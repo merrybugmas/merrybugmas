@@ -41,10 +41,11 @@ def sample(config):
 
 
 # 시험 서버의 진행 상황을 운영 서버의 화면에 전달
-def notifier(control, run_id):
+def notifier(control, data_dir):
     def notify(phase, message):
         print(f"[{phase}] {message}", file=sys.stderr, flush=True)
-        body = {"run_id": run_id, "operation_id": "agent", "message_id": "msg-" + uuid.uuid4().hex[:16], "phase": phase, "message": message}
+        # 수정하는 동안 유입이 이어져 실험이 바뀌므로 보낼 때마다 가장 최근 실험을 찾음
+        body = {"run_id": latest_run(data_dir)[0], "operation_id": "agent", "message_id": "msg-" + uuid.uuid4().hex[:16], "phase": phase, "message": message}
         request = urllib.request.Request(control + "/api/agent/progress", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
 
         # 화면 알림이 실패해도 수정 작업은 계속함
@@ -59,12 +60,12 @@ def notifier(control, run_id):
 # 시험 환경에서 고치고 채택된 수정의 PR 준비
 def repair(data_dir, control, confirm=False, draft=True, agent=True, model="gpt-6.2-sol", effort="medium", timeout=1800):
     run_id, config = latest_run(data_dir)
-    notify = notifier(control, run_id)
+    notify = notifier(control, data_dir)
     notify("analyzing", "운영 서버는 그대로 두고 시험 서버를 따로 준비합니다.")
     dest = Path(tempfile.mkdtemp(prefix="mbm-repair-")) / time.strftime("%H%M%S")
     print(f"시험 환경: {dest}", file=sys.stderr, flush=True)
     result = runner.run_once("live", dest, Path(data_dir) / "catalog.sqlite", agent=agent, model=model, effort=effort, timeout=timeout,
-                             load=sample(config), strip=False, notify=notify, relay=(control, run_id))
+                             load=sample(config), strip=False, notify=notify, relay=(control, str(Path(data_dir).resolve())))
     out = {"production_run": run_id, "test_environment": result["root"], "test_port": result["port"], "load": result.get("load"),
            "outcome": result.get("outcome"), "passed": result.get("passed"), "decisions": result.get("decisions")}
 

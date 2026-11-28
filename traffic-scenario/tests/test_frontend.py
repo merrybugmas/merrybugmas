@@ -667,8 +667,8 @@ class TrafficFrontendTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder, patch.dict('os.environ', {'MBM_DATA_DIR': folder}), patch('frontend.session.subprocess.Popen', Fake):
             session.handle_key('f')
-            self.assertIn('유입이 끝난 뒤', session.status()['message'])
-            session.run_id, session.run = 'run-1', snapshot(status='completed')
+            self.assertIn('유입을 먼저', session.status()['message'])
+            session.run_id, session.run = 'run-1', snapshot(status='running')
             session.handle_key('f')
             self.assertIn('한 번 더', session.status()['message'])
             self.assertEqual(started, [])
@@ -699,6 +699,29 @@ class TrafficFrontendTests(unittest.TestCase):
         self.assertFalse(session.active())
         session.execute(['surge'])
         self.assertEqual(session.run_id, 'run-new')
+
+    # Codex가 고치는 동안에는 유입이 끝나면 이어서 보내고 수정이 끝나면 멈춤
+    def test_load_continues_only_while_repair_is_running(self):
+        calls = []
+
+        # 새 실험 요청만 기록
+        def api(method, path, body=None):
+            calls.append((method, path))
+            return {'run_id': 'run-next'}
+
+        session = Session('http://127.0.0.1:8000', transport=api)
+        session.run_id, session.run = 'run-1', snapshot(status='completed')
+        session.keep_load()
+        self.assertEqual(calls, [])
+        session.repair = Mock(poll=Mock(return_value=None))
+        session.agent = '코드 수정: 가설'
+        session.keep_load()
+        self.assertEqual(calls, [('POST', '/api/runs')])
+        self.assertEqual(session.agent, '코드 수정: 가설')
+        session.run = snapshot(status='completed')
+        session.repair.poll.return_value = 0
+        session.keep_load()
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == '__main__':

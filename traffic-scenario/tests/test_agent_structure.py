@@ -1,5 +1,6 @@
 import ast
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -139,11 +140,17 @@ def test_verification_load_is_a_short_sample_at_the_same_rate():
     assert repair.sample({**config, "request_count": 200, "arrival_duration_s": 2.0})["request_count"] == 200
 
 
-def test_judge_relays_agent_progress_to_production_screen(monkeypatch):
+def test_judge_relays_agent_progress_to_production_screen(monkeypatch, tmp_path):
     sent = []
+
+    for index, name in enumerate(("run-old", "run-prod")):
+        (tmp_path / "runs" / name).mkdir(parents=True)
+        (tmp_path / "runs" / name / "config.json").write_text("{}")
+        os.utime(tmp_path / "runs" / name / "config.json", (index + 1, index + 1))
+
     monkeypatch.setattr(judge.subprocess, "run", lambda cmd, **kw: type("Done", (), {"stdout": "{}", "stderr": "", "returncode": 0})())
     monkeypatch.setenv("MBM_RELAY_CONTROL", "http://127.0.0.1:1")
-    monkeypatch.setenv("MBM_RELAY_RUN", "run-prod")
+    monkeypatch.setenv("MBM_RELAY_DATA", str(tmp_path))
     monkeypatch.setattr(judge.urllib.request, "urlopen", lambda request, timeout: sent.append(json.loads(request.data)) or type("R", (), {"close": lambda self: None})())
     judge.execute(["progress", "run-test", "analyzing", "가설"])
     judge.execute(["scope"])

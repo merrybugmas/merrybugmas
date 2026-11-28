@@ -71,9 +71,9 @@ def run_once(state, dest, catalog, rules="study", effort="medium", timeout=1800,
            "MBM_TARGET_PORT": str(port + 1), "MBM_TARGET_URL": f"http://127.0.0.1:{port + 1}", "MBM_CONTROL_URL": f"http://127.0.0.1:{port}"}
     env.pop("MBM_DATA_DIR", None)
 
-    # 시험 서버의 진행 알림을 전달할 운영 서버 주소와 실험 번호
+    # 시험 서버의 진행 알림을 전달할 운영 서버 주소와 데이터 폴더
     if relay:
-        env.update(MBM_RELAY_CONTROL=relay[0], MBM_RELAY_RUN=relay[1])
+        env.update(MBM_RELAY_CONTROL=relay[0], MBM_RELAY_DATA=relay[1])
 
     procs, result = [], {"state": state, "rules": rules, "model": model, "effort": effort}
 

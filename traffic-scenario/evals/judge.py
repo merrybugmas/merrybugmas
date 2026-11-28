@@ -33,10 +33,14 @@ def execute(argv):
 # 시험 서버에서 남긴 진행 알림을 실행한 터미널과 운영 서버의 화면에 전달
 def relay(phase, message):
     print(f"[{phase}] {message}", file=sys.stderr, flush=True)
-    control, run_id = os.getenv("MBM_RELAY_CONTROL"), os.getenv("MBM_RELAY_RUN")
+    control, data = os.getenv("MBM_RELAY_CONTROL"), os.getenv("MBM_RELAY_DATA")
+    # 수정하는 동안 운영 쪽 유입이 이어져 실험이 바뀌므로 보낼 때마다 가장 최근 실험을 찾음
+    folders = [f for f in (Path(data) / "runs").glob("*") if (f / "config.json").exists()] if control and data else []
 
-    if not control or not run_id:
+    if not folders:
         return
+
+    run_id = max(folders, key=lambda f: (f / "config.json").stat().st_mtime).name
 
     body = {"run_id": run_id, "operation_id": "agent", "message_id": "msg-" + uuid.uuid4().hex[:16], "phase": phase, "message": message}
     request = urllib.request.Request(control + "/api/agent/progress", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})

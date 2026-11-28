@@ -121,11 +121,11 @@ class Session:
     # 화면에서 Codex 수정 실행. 유료 실행이라 같은 키를 한 번 더 눌러야 시작
     def start_repair(self, publish):
         with self.lock:
-            if self.repair and self.repair.poll() is None:
+            if self.repairing():
                 self.message = 'Codex가 이미 수정 중입니다.'
                 return
-            if not self.complete():
-                self.message = '유입이 끝난 뒤에 Codex 수정을 시작할 수 있습니다.'
+            if not self.run_id:
+                self.message = '유입을 먼저 보낸 뒤에 Codex 수정을 시작할 수 있습니다.'
                 return
             now = time.monotonic()
             if self.armed[0] != publish or now - self.armed[1] > 5:
@@ -137,7 +137,21 @@ class Session:
             log = (Path(os.getenv('MBM_DATA_DIR', ROOT / 'data')) / 'repair.log').open('w')
             command = [sys.executable, '-B', '-m', 'evals.repair'] + (['--publish'] if publish else [])
             self.repair = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-            self.message = 'Codex 수정을 시작했습니다. 진행 단계는 성능 개선 에이전트 칸에 표시됩니다.'
+            self.message = 'Codex 수정을 시작했습니다. 수정하는 동안 고객 유입은 계속됩니다.'
+
+    # Codex 수정이 아직 실행 중인지 확인
+    def repairing(self):
+        return bool(self.repair and self.repair.poll() is None)
+
+    # Codex가 고치는 동안 유입이 끝나면 새 고객 급증을 이어서 보냄
+    def keep_load(self):
+        if not self.repairing() or not self.complete():
+            return
+        try:
+            self.execute(['surge'])
+        except ValueError:
+            # 직전 실험의 기록 회수가 덜 끝나 거절되면 다음 차례에 다시 시도
+            pass
 
     # 키보드와 채팅 명령을 같은 작업 큐에 전달
     def command(self, text):
@@ -179,6 +193,7 @@ class Session:
                             self.busy = False
                         self.jobs.task_done()
                 self.poll()
+                self.keep_load()
                 with self.lock:
                     self.error = None
             except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -221,7 +236,8 @@ class Session:
                 self.comparison = None
                 self.lines = []
                 self.message = '같은 요청 계획으로 재실험합니다.' if action == 'replay' else '실제 상품 검색 부하를 시작합니다.'
-                self.agent = '외부 성능 개선 에이전트의 진행 이벤트를 기다립니다.'
+                if not self.repairing():
+                    self.agent = '외부 성능 개선 에이전트의 진행 이벤트를 기다립니다.'
         elif action == 'stop':
             if not self.run_id or (self.run and self.run['status'] not in ('pending', 'running', 'stopping')):
                 with self.lock:
