@@ -16,6 +16,7 @@ Grafana·Sentry 호출로 바꾸면 된다. 의존성 없음(Python 3.8+ 표준 
   python3 xmas_market.py --snapshot 60 --size 100x30   # 60초 시뮬레이션 뒤 한 프레임 출력
 """
 import argparse
+import copy
 import math
 import os
 import random
@@ -38,6 +39,8 @@ try:
 except ImportError:  # pragma: no cover
     fixer = None
 import elf  # noqa: E402 — 엘프 점원: 트래픽 대응 에이전트 (레버: 캐시·계산대·번호표)
+import rules  # noqa: E402 — 비즈니스 규칙: 고치기 전에 담당 팀에 물어야 하는 곳 (규칙 파일이 없으면 꺼짐)
+import knowledge  # noqa: E402 — 서비스/오류/사례/규칙 관계와 사례 검색 (LLM 호출 없음)
 try:
     import traffic_live  # 트래픽 실연동 (/metrics 읽기, --live)
 except ImportError:  # pragma: no cover
@@ -303,7 +306,10 @@ SCENARIOS = [
      ["Sentry 미해결 이슈 = 쥐. 병정(sentry-bot)이 출동해", "triage → fix → review → MR 로 처치한다."]),
     ("overview", "📊 개요", "숫자 대시보드",
      ["트래픽과 Sentry를 숫자·그래프로 한눈에.", "움직이는 장면 없이 1초에 한 번 갱신."]),
+    ("agents", "🤖 에이전트", "병정·엘프 한눈에",
+     ["병정 셋(sentry-bot)과 엘프(트래픽)가 지금 무엇을 하는지,", "맡은 일·처리 건수·마지막 대답을 카드로 본다."]),
 ]
+VIEW_NAMES = tuple(c[0] for c in SCENARIOS)
 
 
 def stars(v):
@@ -327,6 +333,15 @@ ISSUE_CATALOG = [
     ("SEARCH", "<obscura:bootstrap> globalThis.fetch override", "needs-human"),
 ]
 KIND_WEIGHTS = {"fixable": 0.55, "noise": 0.25, "needs-human": 0.20}
+# 서버(Python) 에러 mock. 평소 흐름에는 섞지 않고 ./market outbreak N server 로만 나온다 (기존 난수 순서를 지킨다)
+SERVER_CATALOG = [
+    ("KeyError: 'rate'", "fixable"),
+    ("ZeroDivisionError: division by zero", "fixable"),
+    ("TypeError: unsupported operand type(s) for +: 'int' and 'NoneType'", "fixable"),
+    ("sqlite3.OperationalError: database is locked", "needs-human"),
+    ("ConnectionRefusedError: [Errno 61] Connection refused", "needs-human"),
+    ("BrokenPipeError: [Errno 32] Broken pipe", "noise"),
+]
 
 
 class MockSource:
@@ -363,6 +378,19 @@ class MockSource:
             "id": "%s-%s" % (proj, base36(self.seq)),
             "title": title,
             "kind": kind,
+            "layer": "front",
+            "review_block": kind == "fixable" and R.random() < 0.15,
+        }
+
+    def make_server_issue(self, service=None):
+        """서버(Python) 에러 mock 이슈 하나."""
+        title, kind = R.choice(SERVER_CATALOG)
+        self.seq += R.randint(1, 9)
+        return {
+            "id": "%s-%s" % (service if service and service != "ALL" else "WEB", base36(self.seq)),
+            "title": title,
+            "kind": kind,
+            "layer": "server",
             "review_block": kind == "fixable" and R.random() < 0.15,
         }
 
@@ -472,6 +500,9 @@ SOLDIER_NAMES = ["루돌프", "진저", "호두"]
 ISSUE_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]+-[0-9A-Za-z]+")
 # 명령 뜻 (앞에 있는 것부터 본다)
 ORDER_WORDS = [
+    # 팀 문의로 멈춘 쥐를 사람이 확인한 뒤 진행시킨다. "담당자 확인 완료" 가 human 으로 가지 않게 맨 앞.
+    # 그냥 "진행" 은 넣지 않는다 ("진행 상황 보고" 가 report 가 아니게 되므로)
+    ("proceed", ("확인 완료", "확인완료", "진행해", "진행 해", "진행시켜", "proceed")),
     ("report", ("보고", "상황", "뭐해", "현황", "어때", "status", "report")),
     ("noise", ("noise", "노이즈", "무시", "쫓아")),
     ("human", ("사람", "담당자", "휴먼", "human", "에스컬")),
@@ -479,14 +510,14 @@ ORDER_WORDS = [
     ("rest", ("복귀", "쉬어", "돌아와", "대기", "멈춰", "그만", "휴식", "rest", "home", "stop")),
     ("go", ("출동", "가자", "일해", "시작", "재개", "나가", "go", "start")),
 ]
-OUTCOME_WORD = {"fixed": "MR 생성", "noise": "noise 쫓아냄", "human": "사람 호출"}
+OUTCOME_WORD = {"fixed": "MR 생성", "noise": "noise 쫓아냄", "human": "사람 호출", "ask": "팀 문의"}
 def kind_word(issue):
     """화면에 쓸 판정: AI 판정을 기다리는 중이면 '판정 중'."""
     return "판정 중" if issue.get("ai") == "pending" else issue["kind"]
 
 
 STATE_WORD = {"walk": "추격", "triage": "트리아지", "fix": "수정", "review": "리뷰", "shoo": "쫓는", "flag": "사람 호출",
-              "after": "마무리"}
+              "ask": "팀 문의", "after": "마무리"}
 
 
 class Soldier:
@@ -580,8 +611,8 @@ class Soldier:
         if self.state == "triage" and m.issue.get("ai") == "pending" and self.timer > -8:
             self.bubble = "? AI 판정 중"  # AI 판정이 올 때까지 최대 8초 더 기다린다
             return
-        if self.state == "fix" and m.issue.get("pr") == "pending" and self.timer > -150:
-            self.bubble = "PR 작성 중…"  # 실제 패치·push·PR 이 끝날 때까지 기다린다 (최대 150초)
+        if self.state == "fix" and m.issue.get("pr") == "pending" and self.timer > -300:
+            self.bubble = "PR 작성 중…"  # 실제 패치·Codex 리뷰(한 번에 하나씩)·push·PR 이 끝날 때까지 (최대 300초)
             if R.random() < 6 * dt:
                 world.spark(m.x + R.uniform(0, 14), m.y - R.uniform(0, 5))
             return
@@ -596,7 +627,9 @@ class Soldier:
                 world.log("🧠 트리아지 %s -> %s: %s" % (iid, kind, m.issue["note"]), 229)
             else:
                 world.log("트리아지 %s: %s -> %s" % (iid, m.issue["title"][:38], kind), 229)
-            if kind == "fixable":
+            if kind == "fixable" and world.ask_rules(m):  # 비즈니스 규칙: 담당 팀 확인 전에는 고치지 않는다
+                self.state, self.timer, self.bubble = "ask", 1.1, "? 팀 문의"
+            elif kind == "fixable":
                 self.state, self.timer = "fix", 2.6
                 world.start_real_fix(m, self)
             elif kind == "noise":
@@ -605,9 +638,13 @@ class Soldier:
                 self.state, self.timer, self.bubble = "flag", 1.1, "!! call human"
         elif self.state == "fix":
             pr = m.issue.get("pr")
-            if pr == "pending":  # 150초 안에 안 끝났다
+            if pr == "pending":  # 300초 안에 안 끝났다
                 m.issue["pr"], m.issue["pr_err"] = None, "시간 초과"
-            if m.issue.get("pr_err"):  # 실제 수정을 못 했다: 사람에게 넘긴다 (MR 을 지어내지 않는다)
+            if m.issue.get("ask_rules"):  # 패치가 '문의' 규칙에 걸리는 곳을 바꾼다: PR 대신 팀 문의
+                world.log("📜 %s 패치가 %s 에 걸림 - PR 을 열지 않고 팀에 문의" % (
+                    iid, ", ".join(r["id"] for r in m.issue["ask_rules"])), 141)
+                self.state, self.timer, self.bubble = "ask", 1.1, "? 팀 문의"
+            elif m.issue.get("pr_err"):  # 실제 수정을 못 했다: 사람에게 넘긴다 (MR 을 지어내지 않는다)
                 world.log("🔧 %s 자동 수정 실패 (%s) - 사람에게 넘김" % (iid, m.issue["pr_err"][:60]), 208)
                 m.issue["kind"] = "needs-human"
                 self.state, self.timer, self.bubble = "flag", 1.1, "!! 수정 실패"
@@ -650,6 +687,18 @@ class Soldier:
             world.log("%s needs-human - 우리에 가두고 담당자 호출" % iid, 226)
             world.record(m, "human", self)
             self.state, self.timer = "after", 0.4
+        elif self.state == "ask":
+            hit = m.issue.get("ask_rules") or []
+            m.state, m.ttl = "caged", 30.0
+            m.issue["ask"] = True  # 사람이 "확인 완료 진행" 하기 전까지 우리에 둔다 (자동으로 풀지 않음)
+            m.issue["question"] = rules.question(m.issue, hit)
+            world.stats["ask"] += 1
+            world.log("📜 %s 팀 문의 - %s · 질문: %s" % (iid, ", ".join("%s(%s)" % (r["id"], r["team"]) for r in hit),
+                                                    m.issue["question"]), 141)
+            self.say(world, "%s 은(는) %s 확인이 필요합니다. 확인되면 '%s 확인 완료 진행' 이라고 해 주세요"
+                     % (iid, "·".join(sorted({r["team"] for r in hit})), iid))
+            world.record(m, "ask", self)
+            self.state, self.timer = "after", 0.4
         elif self.state == "after":
             self.target = None
             self.bubble = ""
@@ -678,8 +727,8 @@ class World:
         self.hist, self.ehist, self.spawn_times = [], [], []
         self.hist_acc = 0.0
         self.mr = 1400
-        self.stats = {"fixed": 0, "noise": 0, "human": 0, "blocked": 0}
-        self.history = []  # 잡은 쥐 기록: 처리 결과(fixed/noise/human)마다 한 건
+        self.stats = {"fixed": 0, "noise": 0, "human": 0, "blocked": 0, "ask": 0}
+        self.history = []  # 잡은 쥐 기록: 처리 결과(fixed/noise/human/ask)마다 한 건
         self.flying = []  # 처치된 쥐가 뒤쪽 우리로 날아가는 중: [x, y, 우리 안 번호, 경과]
         self.show_hist, self.hist_sel = False, None  # 기록 창을 열었는지 · 강조할 이슈 ID
         self.auto = True
@@ -687,6 +736,8 @@ class World:
         self.ai = None  # ai.Brain: 있으면 병정 명령 해석·트리아지·브리핑을 OpenAI API 로 한다
         self.live = None  # sentry_live.SentryFeed: 있으면 쥐는 실제 Sentry 미해결 이슈다 (트래픽은 mock)
         self.fixer = None  # fixer.Fixer: 있으면 실제 Sentry 이슈의 fixable 판정은 코드 패치 PR 로 이어진다
+        self.rules = []  # 비즈니스 규칙(rules.py). 비어 있으면 규칙 확인 없이 예전과 같다
+        self.kb, self.kb_repo = None, ""
         self.traffic = None  # traffic_live.TrafficFeed: 있으면 rps 는 실제 서버 /metrics 에서 읽은 값이다
         self.traffic_down = False
         self.elf = elf.Elf()  # 트래픽 대응 에이전트. 실서버 레버는 attach_traffic 이 client 를 붙인다
@@ -735,7 +786,7 @@ class World:
             if old.client is not None:  # 실서버 레버는 새 판에서도 그대로 남아 있으니 기준도 이어받는다
                 self.elf.levers, self.elf.base, self.elf.synced = dict(old.levers), dict(old.base), old.synced
             self.stage_gen += 1
-            self.stats = {"fixed": 0, "noise": 0, "human": 0, "blocked": 0}
+            self.stats = {"fixed": 0, "noise": 0, "human": 0, "blocked": 0, "ask": 0}
             self.history, self.show_hist, self.hist_sel, self.flying = [], False, None, []
             self.mr, self.admitted, self.admit_acc = 1400, 0, 0.0
             self.hist, self.ehist, self.spawn_times = [], [], []
@@ -803,6 +854,19 @@ class World:
         else:
             self.set_view("intro")
 
+    # ---- 비즈니스 규칙
+    def ask_rules(self, m):
+        """fixable 쥐의 제목·culprit 을 규칙과 비교한다. '문의' 규칙에 걸리면 True (팀 확인 전에는 고치지 않는다).
+        걸린 규칙은 '주의' 까지 m.issue["rules"]·["rule_notes"] 에 남겨 패치 요청·리뷰에 넘긴다. AI 호출 없음."""
+        hit = rules.match(self.rules, m.issue) if self.rules else []
+        m.issue["rules"], m.issue["rule_notes"] = rules.brief(hit), rules.notes(hit)
+        if m.issue.get("ask_ok"):  # 사람이 팀 확인을 마쳤다
+            return False
+        block = rules.blocking(hit)
+        if block:
+            m.issue["ask_rules"] = block
+        return bool(block)
+
     # ---- 잡은 쥐 기록
     def start_real_fix(self, m, s):
         """실제 Sentry 이슈(--live)이고 수정 레포가 설정돼 있으면 코드 패치 PR 을 만들기 시작한다."""
@@ -819,10 +883,20 @@ class World:
         if self.fixer is None:
             return
         for (gen, issue), res, err in self.fixer.poll():
-            if err is not None:
+            if gen != self.stage_gen:
+                continue
+            if isinstance(err, fixer.AskTeam):  # 패치가 '문의' 규칙에 걸리는 곳을 바꾼다
+                issue["pr"], issue["ask_rules"] = None, err.rules
+            elif isinstance(err, fixer.ReviewRejected):
+                issue["pr"], issue["pr_err"] = None, "Codex 리뷰 반려 - %s" % str(err)[:80]
+                self.log("🔍 Codex 리뷰 반려: %s - %s" % (issue["id"], str(err)[:70]), 208)
+            elif err is not None:
                 issue["pr"], issue["pr_err"] = None, "%s: %s" % (type(err).__name__, str(err)[:80])
             else:
                 issue["pr"] = res
+                rv = res.get("review") if isinstance(res, dict) else None
+                if rv:
+                    self.log("🔍 Codex 리뷰 승인: %s - %s" % (issue["id"], rv["reason"][:70]), 46)
 
     def record(self, m, outcome, s, mr=None, pr=None):
         if outcome == "fixed":  # 처치한 쥐는 뒤쪽 우리로 날아간다
@@ -830,7 +904,12 @@ class World:
         self.history.append({"id": m.issue["id"], "title": m.issue["title"], "kind": m.issue["kind"],
                              "outcome": outcome, "soldier": s.idx + 1, "mr": mr, "t": self.t,
                              "pr": pr["pr"] if pr else None, "url": pr["url"] if pr else None,
-                             "note": (pr["title"] if pr else None) or m.issue.get("fix") or m.issue.get("note") or ""})
+                             "note": (pr["title"] if pr else None) or m.issue.get("fix") or m.issue.get("note") or "",
+                             "rules": m.issue.get("rules") or [], "question": m.issue.get("question", ""),
+                             "layer": m.issue.get("layer", "front"),
+                             "knowledge": copy.deepcopy(m.issue.get("knowledge")),
+                             "knowledge_usage": m.issue.get("knowledge_usage", "reference-only"),
+                             "resolution_status": "pr-open" if pr else ("simulated" if not m.issue.get("live") else outcome)})
         self.history = self.history[-300:]
 
     def open_history(self, iid=None):
@@ -871,7 +950,8 @@ class World:
             "soldiers": [{"id": s.idx + 1, "name": s.name, "state": s.state, "off": s.off,
                           "target": s.target.issue["id"] if s.target else None} for s in self.soldiers],
             "mice": [{"id": m.issue["id"], "title": m.issue["title"], "kind": kind_word(m.issue), "state": m.state,
-                      "age_s": round(self.t - m.issue.get("born_t", self.t)),
+                      "layer": m.issue.get("layer", "front"), "age_s": round(self.t - m.issue.get("born_t", self.t)),
+                      "ask": bool(m.issue.get("ask")),
                       "chasedBy": None if m.claimed is None else m.claimed + 1}
                      for m in self.mice if m.state in ("roam", "held", "caged")],
             # 질문에 답할 수 있게: 처리한 쥐 기록(최근 15건)과 누적 통계
@@ -911,7 +991,7 @@ class World:
         self.dispatch(targets, intent, ids, text)
 
     def dispatch(self, targets, intent, ids, text):
-        if intent in ("catch", "noise", "human") and len(targets) > 1:
+        if intent in ("catch", "noise", "human", "proceed") and len(targets) > 1:
             # 쥐 한 마리는 한 병정이: 놀고 있는 병정, 그다음 복귀 중인 병정, 그다음 번호 순
             rank = {"home": 0, "return": 1, "walk": 2}
             targets = [min(targets, key=lambda s: (s.off, rank.get(s.state, 3), s.idx))]
@@ -920,6 +1000,16 @@ class World:
 
     def do_order(self, s, intent, ids):
         live = {m.issue["id"].upper(): m for m in self.mice if m.state in ("roam", "held", "caged")}
+        if intent == "proceed":  # 사람이 담당 팀 확인을 마쳤다: 팀 문의 우리에서 꺼내 규칙을 지키며 고친다
+            m = live.get(ids[0]) if ids else None
+            if m is None or not m.issue.get("ask"):
+                s.say(self, "%s 팀 문의 중인 쥐가 아닙니다" % (ids[0] + " 는") if ids else
+                      "어느 쥐요? 팀 문의 중인 이슈 ID를 같이 말해 주세요 (예: WEB-2B1 확인 완료 진행)")
+                return
+            m.issue.update(ask=False, ask_ok=True, ask_rules=None)
+            m.state, m.claimed, m.ttl = "roam", None, 0.0
+            self.log("📜 %s 팀 확인 완료 - 규칙을 지키며 수정 진행" % m.issue["id"], 141, "all")
+            intent = "catch"
         if intent in ("catch", "noise", "human"):
             if not ids:
                 s.say(self, "어느 쥐요? 이슈 ID를 같이 말해 주세요 (예: WEB-2B1)")
@@ -931,7 +1021,8 @@ class World:
                       else "%s 쥐는 안 보입니다" % ids[0])
                 return
             if m.state == "caged":
-                s.say(self, "%s 는 우리에 있어요. 담당자 확인을 기다리는 중입니다" % ids[0])
+                s.say(self, ("%s 는 팀 문의 중입니다. 팀 확인이 끝나면 '%s 확인 완료 진행' 이라고 해 주세요" % (ids[0], ids[0]))
+                      if m.issue.get("ask") else "%s 는 우리에 있어요. 담당자 확인을 기다리는 중입니다" % ids[0])
                 return
             if m.state == "held" and m.claimed != s.idx:
                 s.say(self, "%s 는 병정%d 이 이미 잡고 있습니다" % (ids[0], m.claimed + 1))
@@ -968,11 +1059,12 @@ class World:
                 s.say(self, "출동합니다!")
         elif intent == "report":
             mine = [r for r in self.history if r["soldier"] == s.idx + 1]
-            cnt = {k: sum(1 for r in mine if r["outcome"] == k) for k in ("fixed", "noise", "human")}
+            cnt = {k: sum(1 for r in mine if r["outcome"] == k) for k in ("fixed", "noise", "human", "ask")}
             queued = [m.issue["id"] for m in self.mice if m.assigned == s.idx and m.state == "roam"]
             now = ("%s %s 중" % (s.target.issue["id"], STATE_WORD.get(s.state, s.state))) if s.target else \
                 ("%s 맡음, 곧 출동" % queued[0]) if queued else ("복귀 대기" if s.off else "위병소 대기")
-            s.say(self, "%s · 지금까지 MR %d · noise %d · 사람 %d" % (now, cnt["fixed"], cnt["noise"], cnt["human"]))
+            s.say(self, "%s · 지금까지 MR %d · noise %d · 사람 %d%s" % (now, cnt["fixed"], cnt["noise"], cnt["human"],
+                                                              " · 문의 %d" % cnt["ask"] if cnt["ask"] else ""))
         else:
             s.say(self, "무슨 명령인지 모르겠어요 (예: WEB-2B1 잡아 / 복귀 / 출동 / 보고)", 245)
 
@@ -1046,9 +1138,21 @@ class World:
             return  # 실연동 중에는 가짜 쥐를 섞지 않는다
         issue = issue or self.src.make_issue(self.svc_key)
         issue.setdefault("born_t", self.t)
+        if self.kb is not None:
+            # 실연동 서비스는 화면 선택값이 아니라 프로젝트 매핑으로 정한다.
+            repo = self.kb_repo if issue.get("live") else ("demo:merrybugmas" if self.svc_key == "RESUME" else "merrybugmas/demo-web")
+            service = self.kb.service_for(repo, issue.get("project", "")) if issue.get("live") else self.svc_key
+            issue["knowledge"] = self.kb.retrieve(issue, repo, service)
+            issue["knowledge_usage"] = "reference-only"
+            if issue["knowledge"]["cases"]:
+                self.log("📚 %s 참고 사례: %s" % (issue["id"], ", ".join(c["id"] for c in issue["knowledge"]["cases"])), 117)
         if self.ai is not None:  # mock 판정 대신 AI 가 제목을 보고 판정한다 (오기 전까지 병정은 트리아지에서 기다림)
             issue["ai"] = "pending"
-            self.ai.submit("triage", {"id": issue["id"], "title": issue["title"], "service": self.svc_key},
+            payload = {"id": issue["id"], "title": issue["title"],
+                       "service": issue.get("knowledge", {}).get("service") or (issue.get("project") if issue.get("live") else self.svc_key),
+                       "culprit": issue.get("culprit", ""), "event_context": issue.get("event_context"),
+                       "knowledge": issue.get("knowledge"), "layer": issue.get("layer", "front")}
+            self.ai.submit("triage", copy.deepcopy(payload),
                            (self.stage_gen, issue))
         self.mice.append(Mouse(self, issue))
         if self.view == "traffic":
@@ -1088,9 +1192,14 @@ class World:
         if len(self.mice) > n:
             self.log("Sentry 신규 이슈 %s" % self.mice[-1].issue["id"], 203)
 
-    def outbreak(self, n=5):
+    def outbreak(self, n=5, layer="front"):
         if self.live is not None:
             self.log("Sentry 실연동 중 - 가짜 쥐는 만들지 않는다 (실제 미해결 이슈만 나온다)", 245)
+            return
+        if layer == "server":
+            self.log("🖥️ 서버 에러 쥐 떼 출몰! (신규 서버 이슈 %d건)" % n, 203)
+            for _ in range(n):
+                self.spawn_mouse(self.src.make_server_issue(self.svc_key))
             return
         self.log("release-261225 배포 직후 쥐 떼 출몰! (신규 이슈 %d건)" % n, 203)
         for _ in range(n):
@@ -1107,7 +1216,7 @@ class World:
             self.phase, self.show_hist = "menu", False
         elif v == "intro":
             self.phase, self.intro_t = "intro", 0.0
-        elif v in ("overview", "traffic", "sentry"):
+        elif v in VIEW_NAMES:
             if self.service is None:  # 메뉴를 거치지 않고 바로 화면을 부르면 지금 고른 서비스로 시작
                 self.start_stage(self.svc_i, v)
                 return
@@ -1188,19 +1297,24 @@ class World:
                 issue["ai"] = "failed"  # mock 판정 그대로
                 return
             issue.update(kind=res["kind"], note=res["reason"][:60], fix=res["fix"][:50], ai="done")
+            if (issue.get("knowledge") or {}).get("cases") and not getattr(self.ai, "replay", False):
+                issue["knowledge_usage"] = "triage"
             if res["kind"] != "fixable":
                 issue["review_block"] = False
             return
         if gen != self.stage_gen:  # 판이 바뀌었다
             return
         if kind == "traffic":
-            self.elf.on_ai(self, res, err)
+            self.elf.on_ai(self, res, err, obj[1] if isinstance(obj, tuple) else None)
         elif kind == "order":
             if err is not None:
                 self.log("🧠 해석 실패 (%s) - 키워드로 처리" % type(err).__name__, 245, "all")
                 self.order_keywords(obj)
             else:
                 self.apply_ai_order(obj, res)
+        elif kind == "report":
+            path = self.write_report(obj, None if err is not None else res)
+            self.log("📝 사후 보고서%s: %s" % (" (AI 요약 실패 - 기록만)" if err is not None else "", path), 46, "all")
         elif kind == "brief":
             if err is not None:
                 self.log("🧠 브리핑 실패 (%s)" % type(err).__name__, 245, "all")
@@ -1208,6 +1322,77 @@ class World:
                 for line in res["summary"][:3]:
                     self.log("🧠 " + line, 159, "all")
                 self.log("🧠 권고: " + res["advice"], 213, "all")
+
+    def report_data(self):
+        """사후 보고서에 쓰는 사실: 처리 기록 전체 · PR(Codex 리뷰) · 엘프 조치 · 통계. AI 에는 이것만 넘긴다."""
+        st = self.snapshot_state()
+        return {"service": st["service"], "minutes": round(self.t / 60, 1), "live": st["live"],
+                "traffic": {k: st["traffic"].get(k) for k in ("rps", "peak_rps", "crowd", "web")},
+                "stats": st["stats"], "open_mice": st["mice"],
+                "history": [{"id": r["id"], "title": r["title"], "kind": r["kind"], "outcome": r["outcome"],
+                             "soldier": r["soldier"], "pr": r.get("pr"), "url": r.get("url"), "mr": r.get("mr"),
+                             "note": r.get("note", "")} for r in self.history[-60:]],
+                "prs": st["prs"], "elf_actions": self.elf.snapshot()["actions"]}
+
+    def report(self):
+        """./market report: 사후 보고서(마크다운)를 .runtime/reports/ 에 쓴다. AI 가 켜져 있으면 요약·원인·할 일을 1회 받아 붙인다."""
+        data = self.report_data()
+        if self.ai is None or getattr(self.ai, "replay", False):
+            self.log("📝 사후 보고서 (AI 꺼짐 - 기록만): %s" % self.write_report(data, None), 46, "all")
+            return
+        self.log("📝 사후 보고서 작성 중… (OpenAI 1회)", 245, "all")
+        self.ai.submit("report", data, (self.stage_gen, data))
+
+    def write_report(self, d, ai_res):
+        """숫자·표는 기록에서 그대로, 요약·원인·할 일은 AI(있으면). 경로를 돌려준다."""
+        out_dir = getattr(self, "report_dir", None) or os.path.join(RUNTIME_DIR, "reports")
+        os.makedirs(out_dir, exist_ok=True)
+        path = os.path.join(out_dir, "report-%s.md" % time.strftime("%Y%m%d-%H%M%S"))
+        names = {s.idx + 1: s.name for s in self.soldiers}
+        word = {"fixed": "✔ 수정", "noise": "✖ noise", "human": "! 사람", "ask": "? 팀 문의"}
+        L = ["# %s" % ((ai_res or {}).get("title") or "MERRY BUGMAS 사후 보고서"), "",
+             "%s · 서비스 %s · %s분 · 데이터 %s" % (time.strftime("%Y-%m-%d %H:%M"), d["service"] or "ALL", d["minutes"],
+                                              "실연동" if d["live"]["on"] or d["live"]["traffic"] == "metrics" else "mock"), ""]
+        if ai_res:
+            L += ["## 요약 (AI)", ""] + ["- " + x for x in ai_res["summary"]] + [""]
+            L += ["## 원인별 (AI)", ""] + ["- " + x for x in ai_res["causes"]] + [""]
+            L += ["## 사람이 할 일 (AI)", ""] + (["- [ ] " + x for x in ai_res["human_todo"]] or ["- 없음"]) + [""]
+        st = d["stats"]
+        L += ["## 숫자 (기록 그대로)", "",
+              "| 처리한 이슈 | 수정 | noise | 사람에게 | review 반려 | 열린 PR | 엘프 조치 |", "|---|---|---|---|---|---|---|",
+              "| %d | %d | %d | %d | %d | %d | %d |" % (
+                  len(d["history"]), sum(1 for r in d["history"] if r["outcome"] == "fixed"),
+                  sum(1 for r in d["history"] if r["outcome"] == "noise"),
+                  sum(1 for r in d["history"] if r["outcome"] == "human"), st.get("blocked", 0), len(d["prs"]),
+                  sum(1 for a in d["elf_actions"] if a["by"] != "원복")), ""]
+        if d["history"]:
+            L += ["## 처리한 이슈", "", "| 결과 | 이슈 | 판정 | 병정 | PR·MR | 근거 | 제목 |", "|---|---|---|---|---|---|---|"]
+            for r in d["history"]:
+                link = "[#%s](%s)" % (r["pr"], r["url"]) if r.get("pr") else ("!%s" % r["mr"] if r.get("mr") else "-")
+                L.append("| %s | %s | %s | %s | %s | %s | %s |" % (
+                    word.get(r["outcome"], r["outcome"]), r["id"], r["kind"], names.get(r["soldier"], r["soldier"]),
+                    link, (r["note"] or "").replace("|", "/"), r["title"][:60].replace("|", "/")))
+            L.append("")
+        if d["prs"]:
+            L += ["## 병정이 연 PR (Codex 리뷰)", ""]
+            for p in d["prs"]:
+                rv = p.get("review") or {}
+                L.append("- [#%s](%s) %s (%s)%s" % (p["pr"], p["url"], p["title"], p["issue"],
+                                                  " — 🔍 Codex: %s" % rv["reason"] if rv.get("reason") else ""))
+            L.append("")
+        if d["elf_actions"]:
+            L += ["## 🧝 트래픽 대응 (엘프)", "", "| 초 | 레버 | 누가 | 근거 | 결과 | AI 의견 |", "|---|---|---|---|---|---|"]
+            for a in d["elf_actions"]:
+                L.append("| %s | %s | %s | %s | %s | %s |" % (a["t"], a["lever"], a["by"], a["reason"], a.get("result") or "-",
+                                                         a.get("ai") or "-"))
+            L.append("")
+        if ai_res and ai_res["next_steps"]:
+            L += ["## 다음에 (AI 제안)", ""] + ["- " + x for x in ai_res["next_steps"]] + [""]
+        L += ["---", "숫자와 표는 대시보드 기록 그대로다. '(AI)' 절은 그 기록만 넘겨 OpenAI 가 쓴 초안이니 사람이 확인한다."]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(L) + "\n")
+        self.last_report = path
+        return path
 
     def brief(self):
         if self.ai is None or getattr(self.ai, "replay", False):
@@ -1269,7 +1454,7 @@ class World:
 
         for m in self.mice:
             m.update(self, dt)
-            if m.state == "caged" and m.ttl <= 0 and self.auto:
+            if m.state == "caged" and m.ttl <= 0 and self.auto and not m.issue.get("ask"):  # 팀 문의는 사람이 풀 때까지
                 self.log("담당자가 %s 확인 완료 (우리 해제)" % m.issue["id"], 159)
                 m.state, m.ttl = "dead", -1
         self.mice = [m for m in self.mice if not (m.state in ("dead", "flee") and m.ttl < 0)]
@@ -1308,8 +1493,10 @@ class World:
         op, arg = parts[0].lower(), (parts[1] if len(parts) > 1 else "")
         if op in ("spike", "traffic"):
             self.traffic_spike()
-        elif op in ("outbreak", "bugs"):
-            self.outbreak(int(arg) if arg.isdigit() else 5)
+        elif op in ("outbreak", "bugs"):  # outbreak [N] [server]
+            words = arg.lower().split()
+            n = next((int(w) for w in words if w.isdigit()), 5)
+            self.outbreak(n, "server" if any(w in ("server", "서버") for w in words) else "front")
         elif op in ("mouse", "bug"):
             self.spawn_one()
         elif op == "human":
@@ -1325,12 +1512,13 @@ class World:
             else:
                 self.log("채팅 지시: %s 쥐를 찾지 못함" % arg, 245)
         elif op == "view":
-            self.set_view({"0": "overview", "1": "traffic", "2": "sentry"}.get(arg, arg.lower()))
+            self.set_view({"0": "overview", "1": "traffic", "2": "sentry", "3": "agents",
+                           "agent": "agents", "에이전트": "agents"}.get(arg.lower(), arg.lower()))
         elif op in ("start", "stage", "service"):
             a = arg.split()
             idx = self.find_service(a[0]) if a else self.svc_i
             scn = a[1].lower() if len(a) > 1 else (self.view if self.phase == "play" else "sentry")
-            if idx is None or scn not in ("overview", "traffic", "sentry"):
+            if idx is None or scn not in VIEW_NAMES:
                 self.log("채팅 지시: 서비스/화면을 모름 (%s)" % arg[:30], 245, "all")
             else:
                 self.start_stage(idx, scn)
@@ -1338,6 +1526,17 @@ class World:
             self.order(arg)
         elif op in ("elf", "엘프", "lever"):
             self.elf.command(self, arg)
+        elif op == "kb":
+            rows = [m.issue for m in self.mice] + list(reversed(self.history))
+            row = next((r for r in rows if r["id"].lower() == arg.lower()), None) if arg else next(
+                (r for r in rows if (r.get("knowledge") or {}).get("cases")), None)
+            if row:
+                self.open_history(row["id"])
+                ctx = row.get("knowledge") or {}
+                self.log("📚 %s · %s · %s" % (row["id"], ctx.get("reason", "disabled"),
+                                             ", ".join(c["id"] for c in ctx.get("cases", [])) or "관련 사례 없음"), 117, "all")
+            else:
+                self.log("📚 지식 %d건 · 이슈를 지정하세요: ./market kb WEB-xxx" % (len(self.kb.cases) if self.kb else 0), 117, "all")
         elif op == "prs":
             prs = list(self.fixer.db.items()) if self.fixer else []
             if not prs:
@@ -1351,6 +1550,8 @@ class World:
                 self.open_history(arg.upper() or None)
         elif op in ("brief", "briefing", "브리핑"):
             self.brief()
+        elif op in ("report", "postmortem", "보고서"):
+            self.report()
         elif op == "say":
             self.log("💬 codex: " + arg, 183, "all")
         else:
@@ -1371,12 +1572,21 @@ class World:
             "mice": [{"id": m.issue["id"], "title": m.issue["title"],
                       "kind": "pending" if m.issue.get("ai") == "pending" else m.issue["kind"],
                       "note": m.issue.get("note", ""),
+                      "knowledge": knowledge.brief(m.issue.get("knowledge")),
+                      "knowledge_usage": m.issue.get("knowledge_usage", "reference-only"),
+                      "layer": m.issue.get("layer", "front"),
+                      "rules": m.issue.get("rules") or [],  # 걸린 비즈니스 규칙 {id, action 문의/주의, team}
+                      "ask": bool(m.issue.get("ask")), "question": m.issue.get("question", ""),  # 팀 문의 중 · 질문 초안
                       "state": m.state, "chasedBy": None if m.claimed is None else m.claimed + 1}
                      for m in self.mice if m.state != "dead"],
             "prs": [dict(v, issue=k) for k, v in (self.fixer.db.items() if self.fixer else [])],
             "history": [{"id": r["id"], "outcome": r["outcome"], "soldier": r["soldier"], "mr": r["mr"],
-                         "pr": r.get("pr"), "url": r.get("url"),
-                         "title": r["title"], "note": r.get("note", "")} for r in self.history[-20:]],
+                         "pr": r.get("pr"), "url": r.get("url"), "layer": r.get("layer", "front"),
+                         "title": r["title"], "note": r.get("note", ""),
+                         "knowledge": knowledge.brief(r.get("knowledge")),
+                         "knowledge_usage": r.get("knowledge_usage", "reference-only"),
+                         "resolution_status": r.get("resolution_status"),
+                         "rules": r.get("rules") or [], "question": r.get("question", "")} for r in self.history[-20:]],
             "soldiers": [{"id": s.idx + 1, "name": s.name, "state": s.state, "off": s.off,
                           "handled": sum(1 for r in self.history if r["soldier"] == s.idx + 1),
                           "target": s.target.issue["id"] if s.target else None} for s in self.soldiers],
@@ -1388,6 +1598,10 @@ class World:
             "ai": {"on": self.ai is not None, "model": self.ai.model if self.ai else None,
                    "calls": self.ai.calls if self.ai else 0, "fails": self.ai.fails if self.ai else 0},
             "view": self.view,
+            "knowledge": {"on": self.kb is not None, "repo": self.kb_repo,
+                          "revision": self.kb.revision if self.kb else "",
+                          "cases": len(self.kb.cases) if self.kb else 0, "errors": self.kb.errors if self.kb else []},
+            "report": getattr(self, "last_report", None),
             "log": ["%02d:%02d %s" % (divmod(int(ts), 60) + (text,)) for ts, text, _, _ in self.logs[-12:]],
         }
 
@@ -1407,8 +1621,10 @@ class World:
             return "배회 중", 203
         if m.state == "held" and m.claimed is not None:
             s = self.soldiers[m.claimed]
-            word = {"walk": "출동", "shoo": "쫓는 중", "flag": "사람 호출"}.get(s.state, s.state)
+            word = {"walk": "출동", "shoo": "쫓는 중", "flag": "사람 호출", "ask": "팀 문의"}.get(s.state, s.state)
             return "병정%d %s" % (m.claimed + 1, word), 117
+        if m.state == "caged" and m.issue.get("ask"):
+            return "📜 팀 문의", 141
         if m.state == "caged":
             return "담당자 대기", 226
         if m.state == "flee":
@@ -1758,12 +1974,12 @@ def bars(vals, n, top, rows):
     return out
 
 
-VIEWS = [("overview", "0 개요"), ("traffic", "1 🎄 트래픽"), ("sentry", "2 🐭 Sentry")]
+VIEWS = [("overview", "0 개요"), ("traffic", "1 🎄 트래픽"), ("sentry", "2 🐭 Sentry"), ("agents", "3 🤖 에이전트")]
 
 
 def header(world, w, paused):
     """맨 윗줄: 제목 + 탭(클릭 가능). 탭 위치를 world.hits 에 기록한다."""
-    title = [("  🎄 MERRY BUGMAS " if w >= 100 else " 🎄 ", 226, True), (" %s " % world.svc[0], 16, True, 223), ("  ", 7)]
+    title = [("  🎄 MERRY BUGMAS " if w >= 116 else " 🎄 ", 226, True), (" %s " % world.svc[0], 16, True, 223), ("  ", 7)]
     segs, x = list(title), seg_width(title) + 1
     label, _ = world.crowd_label()
     blink = int(world.t * 2) % 2
@@ -1906,8 +2122,150 @@ def compose_overview(world, w, h, paused):
             lines.append(seg_line([(" ", 7)] + row, w, 233))
         world.hits += [(1, w, 2, 1 + th, lambda: world.set_view("traffic")),
                        (1, w, 2 + th, 1 + bh, lambda: world.set_view("sentry"))]
-    keys = "[Esc]메뉴 [1]/클릭 트래픽 [2]/클릭 Sentry [t]급증 [b]쥐 떼 [space]정지 [q]종료"
+    keys = "[Esc]메뉴 [1]/클릭 트래픽 [2]/클릭 Sentry [3]에이전트 [t]급증 [b]쥐 떼 [space]정지 [q]종료"
     return lines + log_lines(world, w, LOG_H, ("all", "traffic", "sentry"), keys)
+
+SOLDIER_STATE_WORD = {"home": ("위병소 대기", 250), "walk": ("출동", 117), "triage": ("🔍 triage", 214),
+                      "fix": ("🔧 fix", 214), "review": ("👀 review", 214), "shoo": ("🧹 noise 쫓는 중", 245),
+                      "flag": ("📞 사람 호출", 226), "return": ("복귀 중", 250),
+                      "ask": ("📜 팀 문의", 141), "after": ("✔ 마무리", 46)}
+OUTCOME_WORD = {"fixed": ("MR", 46), "noise": ("noise", 245), "human": ("사람", 226), "ask": ("문의", 141)}
+
+
+def soldier_card(world, s, width, height):
+    """병정 한 명: 상태 · 맡은 쥐 · 처리 건수 · 최근 처리 · 마지막 대답."""
+    iw = width - 4
+    word, col = SOLDIER_STATE_WORD.get(s.state, (s.state, 250))
+    mine = [r for r in world.history if r["soldier"] == s.idx + 1]
+    n = {k: sum(1 for r in mine if r["outcome"] == k) for k in OUTCOME_WORD}
+    body = [[("  상태 ", 245), (word, col, True), ("  " + s.bubble if s.bubble and s.busy else "", 245),
+             ("   ⏸ 복귀 명령" if s.off else "", 208)]]
+    if height - 2 <= 3:  # 좁은 화면: 상태 · 맡은 쥐 · 처리 건수 · 마지막 대답을 두세 줄에
+        if s.target is not None:
+            body[0] += [("  │ ", 240), (s.target.issue["id"], 203, True), (" " + s.target.issue["title"], 250)]
+        body[0] += [("  │ 처리 %d건" % len(mine), 245)]
+        if s.speech:
+            body.append([("  💬 ", 183), (s.speech, 183)])
+        title = [("💂 병정%d %s" % (s.idx + 1, s.name), 231, True), (" · sentry-bot", 245)]
+        return card(width, height, title, "클릭 ▸ 전투", body, 117 if s.busy else (208 if s.off else 240))
+    if s.target is not None:
+        body.append([("  맡은 쥐 ", 245), (s.target.issue["id"], 203, True), (" " + s.target.issue["title"], 250)])
+    else:
+        body.append([("  맡은 쥐 -", 242)])
+    body.append([("  처리 ", 245), (str(len(mine)), 231, True), ("건   ", 245)]
+                + sum(([("%s %d  " % (OUTCOME_WORD[k][0], n[k]), OUTCOME_WORD[k][1])] for k in OUTCOME_WORD), []))
+    for i, r in enumerate(reversed(mine[-3:])):  # 최근 처리 3건 (새것 위)
+        tag, tcol = OUTCOME_WORD.get(r["outcome"], (r["outcome"], 250))
+        extra = " PR #%s" % r["pr"] if r.get("pr") else (" !%s" % r["mr"] if r.get("mr") else "")
+        body.append([("  최근 " if i == 0 else "       ", 245), (r["id"], 250, True), (" → %s%s" % (tag, extra), tcol)])
+    if s.speech:
+        body.append([])
+        body += [[("  💬 " if i == 0 else "     ", 183), (part, 183)] for i, part in enumerate(wrap_text(s.speech, iw - 6, 3))]
+    title = [("💂 병정%d %s" % (s.idx + 1, s.name), 231, True), (" · sentry-bot", 245)]
+    bc = 117 if s.busy else (208 if s.off else 240)
+    return card(width, height, title, "클릭 ▸ 전투", body, bc)
+
+
+def elf_card(world, width, height):
+    """엘프: 상태 · 레버 · 압력 · 승인 대기 · 최근 조치 · 마지막 대답."""
+    e = world.elf
+    iw = width - 4
+    st = e.state if e.auto else "off"
+    p = e.last or {}
+    body = [[("  ", 245)] + elf_segs(world)[1:]]
+    load = p.get("load")
+    seg = [("  부하 ", 245), ("-" if load is None else "%d%%" % round(load * 100), 231, True)]
+    if p.get("error_pct") is not None:
+        seg += [("  5xx ", 245), ("%.1f%%" % p["error_pct"], 203 if p["error_pct"] >= 5 else 250)]
+    if p.get("latency_ms") is not None:
+        seg += [("  응답 ", 245), ("%dms" % p["latency_ms"], 250)]
+    if p.get("waiting"):
+        seg += [("  대기 ", 245), (str(p["waiting"]), 250)]
+    if p.get("mock"):
+        seg.append(("  (추정)", 242))
+    body.append(seg)
+    if e.pending:
+        body.append([("  ⚠ 승인 대기: ", 226, True), (elf.LEVER_WORD.get(e.pending, e.pending), 226, True),
+                     ("  → '엘프 승인'/'거절'", 245)])
+    acts = e.actions[-2:]
+    body.append([("  조치 ", 245), (str(len(e.actions)), 231, True), ("건" + ("" if acts else " - 아직 없음"), 245)])
+    for a in reversed(acts):
+        body.append([("   · %s " % elf.LEVER_WORD.get(a["lever"], a["lever"]), 250),
+                     ("(%s) " % a["by"], 245), (a.get("result") or a.get("reason") or "", 242)])
+    if e.speech:
+        body.append([])
+        body += [[("  💬 " if i == 0 else "     ", 120), (part, 120)] for i, part in enumerate(wrap_text(e.speech, iw - 6, 2))]
+    title = [("🧝 엘프", 231, True), (" · 트래픽 대응", 245)]
+    bc = {"ask": 226, "flag": 203, "watch": 214, "think": 141}.get(st, 37)
+    return card(width, height, title, "클릭 ▸ 대기열", body, bc)
+
+
+def wrap_text(text, n, max_lines):
+    """화면 폭(한글 2칸) 기준으로 줄을 나눈다. 넘치면 마지막 줄 끝을 … 으로."""
+    out, cur = [], ""
+    for ch in text:
+        if dw(cur + ch) > n:
+            out.append(cur)
+            cur = ""
+        cur += ch
+    if cur:
+        out.append(cur)
+    if len(out) > max_lines:
+        out = out[:max_lines]
+        last = out[-1]
+        while last and dw(last) > n - 1:
+            last = last[:-1]
+        out[-1] = last + "…"
+    return out
+
+
+def compose_agents(world, w, h, paused):
+    """에이전트 오버뷰: 병정 셋 + 엘프를 카드로. 병정 카드는 전투, 엘프 카드는 대기열로 간다."""
+    lines = [header(world, w, paused)]
+    out = sum(1 for s in world.soldiers if s.busy)
+    e = world.elf
+    st = e.state if e.auto else "off"
+    summary = [("  🤖 에이전트 %d" % (len(world.soldiers) + 1), 231, True),
+               ("  │ 💂 출동 ", 250), ("%d/%d" % (out, len(world.soldiers)), 117, True),
+               ("  │ 🧝 ", 250), (elf.STATE_WORD.get(st, st), 120, True)]
+    if world.ai is not None:
+        summary += [("  │ 🧠 %s %d회" % (world.ai.model, world.ai.calls), 141)]
+    if world.fixer is not None:
+        summary += [("  │ 🔀 PR %d" % len(world.fixer.db), 245)]
+    lines.append(seg_line(summary, w, 235))
+    log_h = LOG_H if h >= 28 else 4
+    bh = h - 2 - log_h
+    soldiers = list(world.soldiers)
+    to_sentry, to_traffic = (lambda: world.set_view("sentry")), (lambda: world.set_view("traffic"))
+    if w >= 100:
+        cw_ = (w - 3) // 2
+        rh = bh // 2
+        cells = [(soldier_card(world, s, cw_, rh if i < 2 else bh - rh), to_sentry) for i, s in enumerate(soldiers)]
+        cells.append((elf_card(world, cw_, bh - rh), to_traffic))
+        for r in range(0, len(cells), 2):
+            pair = cells[r:r + 2]
+            y0 = len(lines) + 1
+            for (card_l, act), x0 in zip(pair, (2, 3 + cw_)):
+                world.hits.append((x0, x0 + cw_ - 1, y0, y0 + len(card_l) - 1, act))
+            rows = max(len(c) for c, _ in pair)
+            for i in range(rows):
+                segs = [(" ", 7)]
+                for c, _ in pair:
+                    segs += (fit(c[i], cw_) if i < len(c) else [(" " * cw_, 7)]) + [(" ", 7)]
+                lines.append(seg_line(segs, w, 233))
+    else:
+        each = max(3, bh // (len(soldiers) + 1))
+        cards = [(soldier_card(world, s, w - 2, each), to_sentry) for s in soldiers]
+        cards.append((elf_card(world, w - 2, max(4, bh - each * len(soldiers))), to_traffic))
+        for c, act in cards:
+            y0 = len(lines) + 1
+            world.hits.append((1, w, y0, y0 + len(c) - 1, act))
+            lines += [seg_line([(" ", 7)] + row, w, 233) for row in c]
+    while len(lines) < h - log_h:
+        lines.append(seg_line([], w, 233))
+    lines = lines[:h - log_h]
+    keys = "[Esc]메뉴 [0]개요 [1]트래픽 [2]Sentry · 카드 클릭 ▸ 그 화면 [q]종료"
+    return lines + log_lines(world, w, log_h, ("all", "traffic", "sentry"), keys)
 
 
 def title_canvas(world, w, h, density=1.0):
@@ -2109,7 +2467,7 @@ def issue_lines(world, w, h):
     return lines[:h]
 
 
-OUTCOME_TAG = {"fixed": ("✔ MR", 46), "noise": ("✖ noise", 245), "human": ("! 사람", 226)}
+OUTCOME_TAG = {"fixed": ("✔ MR", 46), "noise": ("✖ noise", 245), "human": ("! 사람", 226), "ask": ("? 문의", 141)}
 
 
 def history_lines(world, w, n):
@@ -2120,8 +2478,26 @@ def history_lines(world, w, n):
     per = "  ".join("%d %s %d건" % (s.idx + 1, s.name, sum(1 for r in hist if r["soldier"] == s.idx + 1))
                     for s in world.soldiers)
     lines = [seg_line([("  🏆 잡은 쥐 기록 ", 226, True), ("총 %d건 " % len(hist), 231, True),
-                       ("· MR %d · noise %d · 사람 %d" % (cnt["fixed"], cnt["noise"], cnt["human"]), 250),
+                       ("· MR %d · noise %d · 사람 %d · 문의 %d" % (cnt["fixed"], cnt["noise"], cnt["human"], cnt["ask"]), 250),
                        ("   │ " + per, 117), ("   [r·x·클릭] 닫기", 242)], w, 52)]
+    selected = next((m.issue for m in world.mice if m.issue["id"] == world.hist_sel), None)
+    selected = selected or next((r for r in reversed(hist) if r["id"] == world.hist_sel), {})
+    ctx = selected.get("knowledge") or {}
+    if ctx.get("cases"):
+        used = selected.get("knowledge_usage") == "triage"
+        lines.append(seg_line([("  📚 %s · %s · %s" % (world.hist_sel, "AI 분류에 전달" if used else "검색 참고 자료",
+                                                      ctx.get("revision", "")[:8]), 117, True)], w, 24))
+        for c in ctx["cases"][:2]:
+            lines.append(seg_line([("  %s [%s] %s" % (c["id"], c["status"], c["title"]), 231)], w, 24))
+            lines.append(seg_line([("  근거: " + "; ".join(c["matched_by"]), 250)], w, 24))
+        if ctx.get("rules") and n > 9:
+            lines.append(seg_line([("  규칙: " + ctx["rules"][0]["text"], 220)], w, 24))
+        if n > 12:
+            c = ctx["cases"][0]
+            lines.append(seg_line([("  연결: %s → %s → %s" % (c["service_id"], c["pattern_id"], c["id"]), 117)], w, 24))
+            lines.append(seg_line([("  출처: " + c["sources"][0], 244)], w, 24))
+        if selected.get("resolution_status") == "pr-open":
+            lines.append(seg_line([("  PR 생성 · 머지/배포 후 해결 검증 대기", 220)], w, 24))
     lines.append(seg_line([(" " + pad("결과", 10) + pad("ID", 12) + pad("판정", 13) + pad("병정", 12) + pad("시각", 7)
                             + "AI 판정 근거 │ Sentry 제목", 242)], w, 237))
     live = [m for m in world.mice if m.state == "held" and m.issue["id"] == world.hist_sel]
@@ -2170,6 +2546,9 @@ def compose(world, w, h, paused=False):
     if world.view == "overview":
         world.layout(w, h - 3 - LOG_H)
         return compose_overview(world, w, h, paused)[:h]
+    if world.view == "agents":
+        world.layout(w, h - 3 - LOG_H)
+        return compose_agents(world, w, h, paused)[:h]
 
     lines = [header(world, w, paused)]
     n = max(10, w - 24)
@@ -2188,7 +2567,7 @@ def compose(world, w, h, paused=False):
         n2 = max(10, w - 18 - seg_width(es))
         lines.append(seg_line([("  트래픽 30초 ", 250), (spark(world.hist, n2, world.peak), 51), ("  │ ", 240)] + es, w, 234))
         lines += world.draw("traffic").lines()
-        keys = "[Esc]메뉴 [0]개요 [2]Sentry [t]트래픽 급증 [space]정지 [q]종료"
+        keys = "[Esc]메뉴 [0]개요 [2]Sentry [3]에이전트 [t]트래픽 급증 [space]정지 [q]종료"
         cats = ("all", "traffic")
     else:
         list_h = 6 if h >= 30 else 4
@@ -2206,7 +2585,7 @@ def compose(world, w, h, paused=False):
         lines += world.draw("sentry").lines()
         world.hits += [(x0 + 1, x1 + 1, off + r0 + 1, off + r1 + 1, act) for x0, x1, r0, r1, act in world.scene_hits]
         lines += issue_lines(world, w, list_h)
-        keys = "[Esc]메뉴 [0]개요 [1]트래픽 [b]쥐 떼 [n]쥐 1마리 [h]사람이 처리 [r]/쥐 클릭 잡은 쥐 기록 [q]종료"
+        keys = "[Esc]메뉴 [0]개요 [1]트래픽 [3]에이전트 [b]쥐 떼 [n]쥐 1마리 [h]사람이 처리 [r]/쥐 클릭 잡은 쥐 기록 [q]종료"
         cats = ("all", "sentry")
     lines += log_lines(world, w, log_h, cats, keys)
     if world.show_hist:  # 잡은 쥐 기록 창: 머리줄 아래를 덮는다
@@ -2301,8 +2680,8 @@ def handle_key(world, ch, state):
         world.set_view("menu")
     elif ch == "0":
         world.set_view("overview")
-    elif ch in ("1", "2"):
-        world.set_view("traffic" if ch == "1" else "sentry")
+    elif ch in ("1", "2", "3"):
+        world.set_view({"1": "traffic", "2": "sentry", "3": "agents"}[ch])
     elif ch == "\t":
         order = [v for v, _ in VIEWS]
         world.set_view(order[(order.index(world.view) + 1) % len(order)])
@@ -2382,7 +2761,20 @@ def attach_ai(world, use_ai=True, replay=None):
         world.ai = ai.Brain()
         world.log("🧠 AI 병정 모드 (%s) - 명령 해석·트리아지·브리핑" % world.ai.model, 141, "all")
     else:
-        world.log("키워드 모드 - OPENAI_API_KEY 를 설정하면 AI 병정이 된다", 245, "all")
+        world.log("키워드 모드 - OpenAI 안 씀 (mock 모드는 기본 0회: --live 또는 --ai 로 켠다)" if ai is not None and ai.available()
+                  else "키워드 모드 - OPENAI_API_KEY 를 설정하면 AI 병정이 된다", 245, "all")
+
+
+def attach_knowledge(world):
+    if os.environ.get("XMAS_KB", "on").lower() in ("off", "0", "false"):
+        return False
+    world.kb = knowledge.KnowledgeBase(os.environ.get("XMAS_KB_DIR") or None)
+    world.kb_repo = knowledge.repo_name(os.environ.get("XMAS_FIX_REPO", ""))
+    if world.kb.errors:
+        world.log("📚 지식 파일을 읽지 못함 - 참고 사례 없이 진행", 245, "all")
+        return False
+    world.log("📚 작전 교본 %d건 · 서비스/오류/사례/규칙 연결 · 검색은 OpenAI 0회" % len(world.kb.cases), 117, "all")
+    return True
 
 
 def attach_live(world, feed=None):
@@ -2444,6 +2836,20 @@ def attach_live_all(world):
     attach_fixer(world)
 
 
+def attach_rules(world):
+    """비즈니스 규칙 표(XMAS_RULES 또는 XMAS_FIX_REPO/BUSINESS_RULES.md)를 읽는다. 없으면 규칙 없이(지금과 같음)."""
+    path = rules.default_path()
+    if not path:
+        return False
+    world.rules = rules.load(path)
+    if not world.rules:
+        world.log("📜 비즈니스 규칙 파일을 못 읽었거나 비어 있음 (%s) - 규칙 없이 진행" % path, 245, "all")
+        return False
+    n = len(rules.blocking(world.rules))
+    world.log("📜 비즈니스 규칙 %d개 (문의 %d · 주의 %d) - %s" % (len(world.rules), n, len(world.rules) - n, path), 141, "all")
+    return True
+
+
 def attach_fixer(world):
     """--live + XMAS_FIX_REPO: 실제 Sentry 이슈를 병정이 코드 패치 PR 로 고친다. 실제 OpenAI 가 있어야 한다."""
     if fixer is None or world.live is None or not fixer.configured():
@@ -2451,9 +2857,11 @@ def attach_fixer(world):
     if world.ai is None or not hasattr(world.ai, "ask"):
         world.log("🔧 실제 수정(PR)은 OpenAI API 가 켜져 있어야 한다 - 이번엔 MR 연출로 진행", 245, "all")
         return False
-    world.fixer = fixer.Fixer(ask=world.ai.ask, runtime_dir=RUNTIME_DIR)
-    world.log("🔧 실제 수정 모드 - fixable 이슈는 %s 레포에 패치 PR 을 연다 (최대 %d개, 머지는 사람이)" % (
-        world.fixer.name, world.fixer.max_prs), 141, "all")
+    review = fixer.codex_review if fixer.review_enabled() else None
+    world.fixer = fixer.Fixer(ask=world.ai.ask, runtime_dir=RUNTIME_DIR, review=review)
+    world.fixer.rules = world.rules  # 패치가 '문의' 규칙에 걸리면 PR 대신 팀 문의
+    world.log("🔧 실제 수정 모드 - fixable 이슈는 %s 레포에 패치 PR 을 연다 (최대 %d개, %s, 머지는 사람이)" % (
+        world.fixer.name, world.fixer.max_prs, "PR 전에 Codex 리뷰" if review else "Codex 리뷰 없음"), 141, "all")
     return True
 
 
@@ -2466,6 +2874,8 @@ def run_interactive(skip_intro=False, use_ai=True, replay=None, live=False):
     out = sys.stdout
     world = World()
     attach_ai(world, use_ai, replay)
+    attach_rules(world)
+    attach_knowledge(world)
     if live:
         attach_live_all(world)
     if skip_intro:
@@ -2594,6 +3004,8 @@ def run_stream(w, h, skip_intro=False, use_ai=True, replay=None, live=False):
     import json
     world = World()
     attach_ai(world, use_ai, replay)
+    attach_rules(world)
+    attach_knowledge(world)
     if live:
         attach_live_all(world)
     if skip_intro:
@@ -2674,17 +3086,30 @@ def main():
     ap.add_argument("--snapshot", type=float, metavar="SEC", help="SEC초 시뮬레이션 뒤 한 프레임만 출력하고 종료")
     ap.add_argument("--size", default="100x30", help="--snapshot 화면 크기 (기본 100x30)")
     ap.add_argument("--plain", action="store_true", help="--snapshot 출력에서 색 제거")
-    ap.add_argument("--view", default="overview", choices=["intro", "menu", "overview", "traffic", "sentry"],
+    ap.add_argument("--view", default="overview", choices=["intro", "menu"] + list(VIEW_NAMES),
                     help="--snapshot 화면")
     ap.add_argument("--service", default="ALL", help="--snapshot 스테이지 서비스 (%s)" % ", ".join(s[0] for s in SERVICES))
     ap.add_argument("--skip-intro", action="store_true", help="타이틀 없이 메뉴부터")
     ap.add_argument("--stream", action="store_true", help="옆 패널용: 프레임을 JSON 줄로 stdout 에 (크기는 --size)")
     ap.add_argument("--no-ai", action="store_true", help="OPENAI_API_KEY 가 있어도 AI 병정을 끈다 (키워드·mock 판정)")
+    ap.add_argument("--ai", action="store_true",
+                    help="mock 모드에서도 OpenAI 를 쓴다 (기본: OpenAI 는 --live 일 때만, mock 은 호출 0회)")
     ap.add_argument("--replay", nargs="?", const=REPLAY_DEFAULT, metavar="JSONL",
                     help="API 키 없이 녹화된 실제 AI 트리아지 결과를 재생 (기본 recordings/ai.jsonl)")
+    ap.add_argument("--rules", metavar="MD", help="비즈니스 규칙 표 (기본: XMAS_RULES, 없으면 XMAS_FIX_REPO/BUSINESS_RULES.md)")
+    ap.add_argument("--knowledge", metavar="DIR", help="지식 파일 디렉터리 (기본: knowledge/)")
+    ap.add_argument("--no-knowledge", action="store_true", help="사례 검색 끄기 (비즈니스 규칙은 유지)")
     ap.add_argument("--live", action="store_true",
                     help="실연동(읽기 전용): 쥐 = 실제 Sentry 미해결 이슈 (.env 의 SENTRY_*), 트래픽 = 실제 서버 /metrics (TRAFFIC_METRICS_URL)")
     args = ap.parse_args()
+    if args.rules:
+        os.environ["XMAS_RULES"] = args.rules
+    if args.knowledge:
+        os.environ["XMAS_KB_DIR"] = args.knowledge
+    if args.no_knowledge:
+        os.environ["XMAS_KB"] = "off"
+    # mock 모드(--live 없음)는 OpenAI 를 부르지 않는다 (크레딧 보호). --ai 로만 켠다. --replay 는 API 를 안 쓰니 그대로
+    args.no_ai = args.no_ai or not (args.live or args.ai or args.replay)
     if args.seed is not None:
         R.seed(args.seed)
     if args.stream:
@@ -2694,6 +3119,7 @@ def main():
     if args.snapshot is not None:
         w, h = (int(v) for v in args.size.lower().split("x"))
         world = World()
+        attach_knowledge(world)
         if args.view in ("intro", "menu"):
             world.set_view(args.view)
         else:

@@ -13,6 +13,9 @@ Sentry 이슈 상태는 그대로다. 트래픽(rps)은 여전히 mock 이다. �
   SENTRY_URL         기본 https://sentry.io (EU 조직은 https://de.sentry.io, 자체 호스팅은 그 주소)
   SENTRY_LIMIT       한 번에 가져올 미해결 이슈 수 (기본 20)
   SENTRY_POLL        다시 읽는 주기, 초 (기본 15)
+
+프론트(브라우저)와 서버 에러가 한 프로젝트에 같이 와도 된다. 이슈의 platform 이 서버 언어(python 등)면
+layer "server", 아니면 "front" 로 표시한다 (demo-web 의 server.py 는 platform python 으로 보낸다).
 """
 import json
 import os
@@ -24,9 +27,12 @@ import urllib.parse
 import urllib.request
 
 NOISE_WORDS = ("extension", "chunkloaderror", "script error", "doubleclick", "googletag", "gtag", "metamask",
-               "resizeobserver", "networkerror", "failed to fetch", "load failed", "third-party")
+               "resizeobserver", "networkerror", "failed to fetch", "load failed", "third-party",
+               "brokenpipe", "connectionreset")  # 서버: 손님이 먼저 연결을 끊음
 HUMAN_WORDS = ("api error", " 500", " 502", " 503", " 504", " 401", " 429", "security policy", "csp",
-               "override", "personal data")
+               "override", "personal data",
+               "connectionrefused", "operationalerror", "database is locked")  # 서버: 외부 서버·DB 장애
+SERVER_PLATFORMS = ("python", "node", "java", "go", "ruby", "php", "csharp", "elixir", "rust")
 
 
 def guess_kind(title):
@@ -37,6 +43,11 @@ def guess_kind(title):
     if any(w in t for w in NOISE_WORDS):
         return "noise"
     return "fixable"
+
+
+def layer_of(row):
+    """Sentry 이슈의 platform 으로 프론트/서버를 가른다. 모르면 front (예전과 같음)."""
+    return "server" if str(row.get("platform") or "").lower() in SERVER_PLATFORMS else "front"
 
 
 def configured():
@@ -50,12 +61,46 @@ def to_issue(row):
         "id": str(row.get("shortId") or row.get("id")),
         "title": title,
         "kind": guess_kind(title),
+        "layer": layer_of(row),
         "review_block": False,
         "live": True,
         "url": row.get("permalink") or "",
         "culprit": str(row.get("culprit") or "")[:120],
         "count": row.get("count"),
+        "sentry_id": str(row.get("id") or ""),
+        "project": (row.get("project") or {}).get("slug", "") if isinstance(row.get("project"), dict) else "",
+        "platform": str(row.get("platform") or ""),
     }
+
+
+def event_context(event):
+    """대표 이벤트의 허용 필드만 추출. 사용자/요청 본문/쿠키/locals는 보관하지 않는다."""
+    if not isinstance(event, dict):
+        raise ValueError("이벤트 객체가 아님")
+    frames, types = [], []
+    for entry in event.get("entries") or []:
+        if entry.get("type") != "exception":
+            continue
+        for exc in (entry.get("data") or {}).get("values", [])[-3:]:
+            types.append(str(exc.get("type") or "")[:100])
+            for f in (exc.get("stacktrace") or {}).get("frames", [])[-8:]:
+                filename = str(f.get("filename") or f.get("absPath") or "")
+                filename = filename.split("?")[0].split("#")[0]
+                # URL 인증정보/로컬 사용자명은 제외하고, 확장 출처는 구분할 수 있게 남긴다.
+                if "://" in filename:
+                    parsed = urllib.parse.urlsplit(filename)
+                    filename = ((parsed.scheme + "://") if parsed.scheme in ("chrome-extension", "moz-extension") else "") + parsed.path
+                if filename.startswith(("/Users/", "/home/")):
+                    filename = filename.rsplit("/", 1)[-1]
+                frames.append({"filename": filename[:200], "function": str(f.get("function") or "")[:120],
+                               "line": f.get("lineNo"), "in_app": f.get("inApp")})
+    tags = {t.get("key"): t.get("value") for t in event.get("tags", []) if isinstance(t, dict)}
+    release = event.get("release") or tags.get("release", "")
+    if isinstance(release, dict):
+        release = release.get("version", "")
+    return {"event_id": str(event.get("eventID") or event.get("id") or "")[:100],
+            "exception_types": types, "frames": frames[-12:], "release": str(release)[:160],
+            "environment": str(event.get("environment") or tags.get("environment") or "")[:80]}
 
 
 class SentryFeed:
@@ -64,7 +109,7 @@ class SentryFeed:
     transport(url) -> 응답 JSON(list) 을 바꿔 끼우면 테스트에서 네트워크 없이 쓴다.
     """
 
-    def __init__(self, transport=None, interval=None, timeout=8.0):
+    def __init__(self, transport=None, interval=None, timeout=8.0, with_context=None):
         env = os.environ.get
         self.base = env("SENTRY_URL", "").strip().rstrip("/") or "https://sentry.io"
         self.org, self.project = env("SENTRY_ORG", "").strip(), env("SENTRY_PROJECT", "").strip()
@@ -73,6 +118,8 @@ class SentryFeed:
         self.interval = float(env("SENTRY_POLL", "").strip() or 15) if interval is None else interval
         self.timeout = timeout
         self.transport = transport or self._get
+        self.with_context = (env("SENTRY_EVENT_CONTEXT", "off").lower() in ("on", "1", "true")
+                             if with_context is None else with_context)
         self.seen, self.fresh = {}, queue.Queue()  # seen: id → 이슈 (본 순서대로)
         self.calls = self.fails = 0
         self.last_error = None
@@ -98,9 +145,21 @@ class SentryFeed:
             self.last_error = describe(e)
             raise
         n = 0
-        with self.lock:
-            for row in reversed(rows[:self.limit]):  # 오래된 것부터
-                issue = to_issue(row)
+        for row in reversed(rows[:self.limit]):  # 오래된 것부터
+            issue = to_issue(row)
+            issue["project"] = issue["project"] or self.project
+            with self.lock:
+                if issue["id"] in self.seen:
+                    continue
+            # 첫 수집/피드 worker에서 처리. lock을 잡고 네트워크를 기다리지 않는다.
+            if self.with_context and issue["sentry_id"]:
+                try:
+                    url = "%s/api/0/organizations/%s/issues/%s/events/latest/" % (
+                        self.base, urllib.parse.quote(self.org, safe=""), urllib.parse.quote(issue["sentry_id"], safe=""))
+                    issue["event_context"] = event_context(self.transport(url))
+                except Exception as e:  # 이벤트 상세 조회 실패는 이슈 자체를 버리지 않는다
+                    issue["event_context_error"] = type(e).__name__
+            with self.lock:
                 if issue["id"] not in self.seen:
                     self.seen[issue["id"]] = issue
                     self.fresh.put(dict(issue))

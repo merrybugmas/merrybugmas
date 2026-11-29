@@ -8,10 +8,10 @@
 화면은 전부 반블록 문자 `▀` 로 그린 픽셀아트다. **기본은 mock 데이터 PoC** 이고, `--live` 로 실제 Sentry 미해결 이슈와 실제 서버의 요청 수(rps)를 읽어 올 수 있다(읽기 전용).
 
 ```bash
-python3 xmas_market.py          # 대시보드 (60x22 이상, 256색, 의존성 없음, API 키 없이도 동작)
+python3 xmas_market.py          # 대시보드 mock 모드 (60x22 이상, 256색, 의존성 없음, OpenAI 호출 0회)
 export OPENAI_API_KEY=...       # (선택, .env 에 적어도 됨) 병정이 OpenAI API 로 명령을 해석하고 이슈를 판정한다
+python3 xmas_market.py --ai     # mock 데이터 + OpenAI (키 필요. mock 은 --ai 를 줘야만 OpenAI 를 쓴다)
 python3 xmas_market.py --replay # 키 없이: 녹화해 둔 실제 AI 트리아지 결과로 재생
-python3 xmas_market.py --no-ai  # mock 데이터 + OpenAI 호출 0회 (엘프·병정 모두 규칙/키워드)
 python3 xmas_market.py --live   # (선택) 쥐 = 실제 Sentry 미해결 이슈, 줄 = 실제 서버 rps. .env 설정 필요
 ./run-with-codex.sh             # 왼쪽 Codex 채팅 + 오른쪽 대시보드 (tmux 분할, 없으면 Terminal 창 2개)
 ./run-with-codex.sh auto        # 왼쪽 Codex 자율 운영자: 사람 없이 Codex 가 30초마다 판단해 병정을 지휘
@@ -21,10 +21,23 @@ python3 xmas_market.py --live   # (선택) 쥐 = 실제 Sentry 미해결 이슈,
 
 | 문서 | 내용 |
 |---|---|
-| [docs/run-modes.md](docs/run-modes.md) | 실행 모드: mock / live, OpenAI 켬·끔·녹화 재생, 옆 패널 `/merrybugmas mock noai`, 환경변수 |
+| [docs/architecture.md](docs/architecture.md) | **코드 지도** (AI·개발자용): 파일·구역별 역할, 데이터 흐름, 지켜야 할 규칙, 바꿀 때 같이 고칠 곳, 테스트 쓰는 법 |
+| [docs/run-modes.md](docs/run-modes.md) | 실행 모드: mock / live, OpenAI 켬·끔·녹화 재생, 옆 패널 `/merrybugmas mock`, 환경변수 |
 | [docs/traffic-agent.md](docs/traffic-agent.md) | 🧝 엘프 — 트래픽 대응 에이전트: 감지·판단·레버·원복, AI 예산, 채팅 명령, `status` 필드, 측정 결과 |
 | [AGENTS.md](AGENTS.md) | 채팅 쪽 AI(Codex·Claude Code)가 대시보드를 읽고 지휘하는 규칙 |
 | [docs/submission-draft.md](docs/submission-draft.md) | 공모 제출 초안 |
+
+## 📚 작전 교본 — 온톨로지 + 사례 검색 RAG
+
+서비스·오류 유형·수정 사례·정상 동작 규칙을 연결하고, 이슈마다 관련 사례 최대 3건을 찾아 분류·패치·Codex 리뷰에 전달한다.
+`./market kb <이슈 ID>`로 검색 이유와 출처를 보고, PR에서 참고 사례·검증 체크리스트를 확인한다. 초기 10건은 해결 검증 전의 참고 자료다.
+
+```bash
+python3 tools/demo_knowledge.py        # 키 없이 검색 근거 화면 (OpenAI 0회)
+python3 tools/eval_knowledge.py        # 검색 회귀 평가 (모델 정확도 평가 아님)
+```
+
+설정·실연동·지식 추가·발표 시연은 [docs/knowledge-base.md](docs/knowledge-base.md).
 
 ## 왜 만들었나
 장애가 나면 운영자는 Grafana(트래픽)·Sentry(에러)·자동 수정 봇(sentry-bot)의 진행 상황을 각각 다른 화면에서 맞춰 봐야 한다.
@@ -66,7 +79,7 @@ MERRY BUGMAS 는 이 셋을 **한 장면**으로 합친다. 트래픽은 줄, �
 
 **🧝 엘프가 대응한다.** 줄이 밀리면(5xx·응답 시간·대기 요청) 상점 지붕 위 엘프가 🎁 캐시 → 🧾 계산대 증설 순으로 레버를 당기고,
 10초 뒤 숫자로 효과를 확인한다. 🎫 번호표(넘치는 요청 429)는 사람이 `./market tell 엘프 승인` 해야 켠다. 잠잠해지면 하나씩 원복한다.
-판단은 규칙, OpenAI 가 켜져 있으면 경보마다 첫 판단만 AI 에게 묻는다(실행당 최대 5회). → [docs/traffic-agent.md](docs/traffic-agent.md)
+첫 레버는 규칙이 기다리지 않고 당기고, OpenAI 가 켜져 있으면 그동안 AI 가 "부족하면 다음은?"을 판단한다(경보마다 1회, 실행당 최대 5회). 실측: AI 답을 기다리던 이전 방식보다 5xx 최고치 33% → 20%. → [docs/traffic-agent.md](docs/traffic-agent.md)
 
 ![엘프가 캐시를 켜고 계산대를 늘리는 장면](docs/images/elf.png)
 
@@ -78,8 +91,10 @@ MERRY BUGMAS 는 이 셋을 **한 장면**으로 합친다. 트래픽은 줄, �
 - **fixable** — 칼싸움(fix) → review → `MR !14xx` 생성. 처치한 쥐는 포물선을 그리며 **뒤쪽 `🏆 잡은 쥐` 우리**로 날아간다
 - **noise** — "shoo!" 하고 쫓아낸다 (레포 밖 출처)
 - **needs-human** — 왼쪽 `HUMAN` 우리에 가두고 담당자 호출
+- **팀 문의** — fixable 이어도 비즈니스 규칙(`문의`)에 걸리면 고치지 않고 우리에 둔 채 담당 팀 질문 초안을 남긴다. 팀 확인 뒤 `./market tell 루돌프 <ID> 확인 완료 진행` 으로 다시 고친다 (규칙 표 형식: `rules.py`, 예시: `docs/mock-business-rules.md`)
 - **review block**(약 15%) — 수정 반려. 쥐가 다시 풀려나 다음 런에 재시도
 - 쌓인 쥐가 많으면 병정이 2·3번까지 추가 출동한다
+- 쥐에는 계층(`layer`)이 붙는다: `front` 브라우저 에러 / `server` 서버 에러. mock 서버 쥐는 `./market outbreak 3 server` 로만 나오고, 실연동은 Sentry 이슈의 platform(python 등)으로 가른다 ([demo-web](https://github.com/merrybugmas/demo-web) 의 서버 버그는 `SENTRY_DSN` 으로 같은 프로젝트에 온다)
 
 하늘의 **`📋 잡은 쥐 게시판`** 에는 잡은 쥐가 각각 무슨 버그였는지(결과 · 이슈 ID · 병정 · Sentry 제목) 붙는다.
 화면이 작아 하늘이 좁으면 아래 이슈 목록의 남는 줄에 나온다.
@@ -107,7 +122,7 @@ MERRY BUGMAS 는 이 셋을 **한 장면**으로 합친다. 트래픽은 줄, �
 ```
 
 병정은 `1`·`2`·`3`, `병정2`, 이름, `모두` 로 부른다. 이름 없이 쥐를 지목하면 놀고 있는 병정 하나가 맡는다.
-`OPENAI_API_KEY` 가 없으면 키워드로 알아듣는다. 있으면 아래처럼 OpenAI API 가 해석한다.
+`OPENAI_API_KEY` 가 없거나 mock 모드(기본)면 키워드로 알아듣는다. 키가 있고 `--live` 또는 `--ai` 로 띄우면 아래처럼 OpenAI API 가 해석한다.
 
 ## AI 구조 — 운영자(Codex)가 병정(OpenAI API)을 지휘한다
 
@@ -125,7 +140,7 @@ MERRY BUGMAS 는 이 셋을 **한 장면**으로 합친다. 트래픽은 줄, �
 위 두 화면은 실제 OpenAI API(gpt-5-mini) 호출로 찍었다 (`python3 tools/screenshots.py --ai-only`).
 
 - 출력은 JSON Schema(strict)로 받아 그대로 게임 동작에 연결한다. 호출은 백그라운드 스레드라 화면이 멈추지 않는다.
-- 키가 없거나 호출이 실패하면 키워드 해석·mock 판정으로 돌아간다 (작전 로그에 "키워드로 처리"). `--no-ai` 로 끌 수도 있다.
+- 키가 없거나 호출이 실패하면 키워드 해석·mock 판정으로 돌아간다 (작전 로그에 "키워드로 처리"). mock 모드는 `--ai` 를 주지 않으면 OpenAI 를 부르지 않고, `--live` 에서도 `--no-ai` 로 끌 수 있다.
 - 환경변수(레포의 `.env` 도 읽는다, git 제외): `OPENAI_API_KEY`, `XMAS_AI_MODEL`(기본 `gpt-5-mini`), `XMAS_AI_EFFORT`(기본 `low`), `XMAS_AI=off`, `XMAS_AI_RECORD=경로`(트리아지 녹화).
 - **녹화 재생** `--replay`: `recordings/ai.jsonl` 에 녹화해 둔 실제 OpenAI 트리아지 결과를 같은 이슈 제목에 다시 쓴다. 키 없이 AI 판정 화면을 볼 수 있다. 녹화에 없는 이슈와 명령 해석·브리핑은 키워드·mock 으로 처리하며, 응답을 새로 지어내지 않는다.
 
@@ -143,9 +158,9 @@ needs-human 8건은 모두 맞혔다. 틀린 3건 중 2건은 사람에게 넘�
 Codex·Claude Code 는 이 폴더에서 `AGENTS.md` 를 읽고, 대시보드와는 `.runtime/` 파일로 이어진다.
 - 대시보드는 1초마다 `.runtime/state.json` 에 현황(단계·서비스·트래픽·쥐·병정·잡은 쥐 기록·로그)을 쓴다. 채팅은 `./market status` 로 읽고 숫자로 답한다.
 - 채팅이 `./market start WEB sentry`, `./market tell …`, `./market say …`, `./market outbreak 3` 등을 실행하면 `.runtime/cmd` 를 거쳐 바로 반영된다.
-- 사람도 같은 명령을 쓸 수 있다. 목록은 `./market help`. `./market brief` 는 AI 운영 브리핑.
+- 사람도 같은 명령을 쓸 수 있다. 목록은 `./market help`. `./market brief` 는 AI 운영 브리핑, `./market report` 는 사후 보고서(기록은 표 그대로 + AI 요약·원인·할 일, [예시](docs/eval/report-sample.md)).
 - Claude Code 옆 패널에 띄울 때는 `python3 xmas_market.py --stream --size 90x40` 이 프레임을 JSON 줄로 내보내고, `.runtime/pane_cmd` 로 키·클릭을 받는다.
-- 그 패널 mod 는 `claude-mod/merrybugmas/` 에 있다. 이 폴더에서 `claude --plugin-dir claude-mod/merrybugmas` 로 열면 패널에 대시보드가 실연동(`--live`)으로 뜨고, 병정이 연 PR 이 클릭 링크로 보인다. `/merrybugmas` 로 다시 시작, `/merrybugmas mock` 이면 Sentry·트래픽 둘 다 mock, `/merrybugmas mock noai` 면 OpenAI 도 끈다, `/merrybugmas stop` 으로 끈다 ([docs/run-modes.md](docs/run-modes.md))
+- 그 패널 mod 는 `claude-mod/merrybugmas/` 에 있다. 이 폴더에서 `claude --plugin-dir claude-mod/merrybugmas` 로 열면 패널에 대시보드가 실연동(`--live`)으로 뜨고, 병정이 연 PR 이 클릭 링크로 보인다. `/merrybugmas` 로 다시 시작, `/merrybugmas mock` 이면 Sentry·트래픽 둘 다 mock + OpenAI 0회, `/merrybugmas noai` 면 실연동에서 OpenAI 만 끈다, `/merrybugmas stop` 으로 끈다 ([docs/run-modes.md](docs/run-modes.md))
 
 ## 키
 
@@ -174,7 +189,7 @@ python3 -m unittest discover -s tests -v                             # 스모크
 ```
 
 ## 테스트
-`tests/test_smoke.py` 35개 + `tests/test_elf.py` 17개 (표준 라이브러리 unittest, 52개, 약 7초):
+`tests/test_smoke.py` 43개 + `tests/test_elf.py` 17개 (표준 라이브러리 unittest, 60개, 약 17초):
 - 6개 서비스 × 3개 화면(18개 조합) + 타이틀·메뉴·기록 창이 오류 없이 그려지는지
 - 키워드 병정 명령 (지목·복귀·보고)
 - AI 병정을 가짜 OpenAI 응답으로: 묘사로 가리킨 쥐 해석, 트리아지가 mock 판정을 바꾸고 MR 로그에 수정 요약이 붙는지, 브리핑, 요청이 strict JSON Schema 인지, **API 실패 시 키워드로 폴백**하는지
@@ -183,6 +198,7 @@ python3 -m unittest discover -s tests -v                             # 스모크
 - Sentry 실연동을 가짜 Sentry 응답으로: 실제 이슈가 중복 없이 쥐가 되는지, 가짜 쥐가 섞이지 않는지, AI 가 실제 제목을 판정하는지, **읽기 실패 시 mock 으로 폴백**하는지
 - 엘프(`tests/test_elf.py`): mock 급증에 캐시 → 계산대 순으로 대응하고 해소·원복하는지, 번호표는 승인 전에 안 켜는지, AI 가 고른 레버를 쓰고 예산을 넘으면 규칙으로 가는지, 실서버 레버를 POST 로 바꾸는지, API 장애면 담당자를 부르는지, 레버 없는 서버에서 켠 척하지 않는지
 - 트래픽 실연동을 가짜 `/metrics` 와 가짜 시계로: 카운터 증가분으로 rps 를 내는지, 서버 재시작·읽기 끊김 처리, 가짜 급증을 섞지 않는지, 5xx 비율·응답 시간·Web Vitals 를 읽고 없는 항목은 비워 두는지
+- Codex PR 리뷰를 가짜 Codex 로: 승인이면 PR 에 리뷰 근거, 반려면 PR 없이 사람에게, Codex 실패면 PR 없이 사람에게, 시간 초과면 1회 재시도, 명령이 읽기 전용·스키마 지정인지
 - 실제 수정을 가짜 OpenAI 패치와 가짜 git/gh 로: 실연동 이슈는 PR 이 되고 같은 이슈로 두 번 열지 않는지, 패치가 안 맞거나 스택이 없으면 사람에게 넘기는지(MR 을 지어내지 않는지), mock 이슈는 연출 MR 그대로인지
 - 병정 질의응답: 질문이 answer 로 해석되고 처리 기록이 함께 넘어가는지
 
@@ -228,7 +244,8 @@ python3 xmas_market.py --live --no-ai    # OpenAI 호출 없이 키워드 판정
 
 ```
 fixable 판정 → OpenAI 가 레포 소스(XMAS_FIX_FILES, 기본 app.js·server.py)를 읽고 최소 패치(찾아 바꾸기)를 만든다
-→ 패치가 정확히 한 곳에 맞는지 · 고친 파일이 문법상 맞는지(node --check / py_compile) 확인
+→ 패치가 정확히 한 곳에 맞는지 확인 → Codex(codex exec, 읽기 전용)가 diff 를 리뷰: 반려면 PR 없이 사람에게
+→ 고친 파일이 문법상 맞는지(node --check / py_compile) 확인
 → 별도 git worktree 의 새 브랜치 sentry-bot/<이슈>-<시각> 에 커밋 → push → gh pr create
 → 작전 로그 "🔀 PR #n 생성 … URL", 기록 창 "✔ PR#n", ./market prs, ./market status 의 prs · history[].url
 ```
@@ -236,14 +253,21 @@ fixable 판정 → OpenAI 가 레포 소스(XMAS_FIX_FILES, 기본 app.js·serve
 - **머지는 사람이 한다.** 기본 브랜치에 직접 푸시하지 않고, 쓰고 있는 체크아웃도 건드리지 않는다
 - 같은 이슈는 PR 을 한 번만 연다 (`.runtime/prs.json`). 한 번 실행에 최대 `XMAS_FIX_MAX`(기본 5)개
 - 고칠 위치를 모르는 이슈(스택이 없는 이벤트)나 패치가 맞지 않으면 MR 을 지어내지 않고 **사람에게 넘긴다** (우리에 가둠)
+- 비즈니스 규칙 표가 있으면, 패치가 `문의` 규칙 대상(파일·함수)을 바꿀 때 리뷰·PR 전에 멈추고 팀 문의로 돌린다. `주의` 규칙은 패치 요청·Codex 리뷰·PR 본문에 같이 넘긴다
 - mock 이슈는 지금처럼 `MR !14xx` 연출이다. 실제 PR 은 실연동 이슈에만 열린다
-- 필요: `git`, `gh`(로그인), 대상 레포 push 권한, 실제 OpenAI API (`--replay`·`--no-ai` 에서는 꺼진다)
+- 필요: `git`, `gh`(로그인), 대상 레포 push 권한, 실제 OpenAI API (`--replay`·`--no-ai` 에서는 꺼진다). Codex 리뷰는 `codex` CLI(로그인)가 있으면 켜진다 (`XMAS_FIX_REVIEW=off` 로 끔). Codex 가 90초 안에 답하지 않으면 한 번 더 묻고, 그래도 실패하면 **검토하지 못한 수정은 올리지 않고** 사람에게 넘긴다. 리뷰는 한 번에 하나씩, 추론 강도 medium · MCP 없이 돈다
 
 **확인 (2026-11-27)**: 데모 웹앱의 실제 Sentry 이슈 7건으로 돌려 49초 만에 PR 3개가 열렸다 —
 [#1](https://github.com/merrybugmas/demo-web/pull/1) 장바구니 쿠폰 null 방어,
 [#2](https://github.com/merrybugmas/demo-web/pull/2) 선물 목록 items 확인,
 [#3](https://github.com/merrybugmas/demo-web/pull/3) 배송일 Invalid Date 방지. 셋 다 에러가 난 줄만 고친 1~3줄 수정이다.
 나머지는 백엔드 5xx 2건·HTML 을 JSON 으로 읽는 에러 1건을 사람에게, 광고 스크립트 1건을 noise 로 보냈다. OpenAI 호출 10회, 실패 0.
+#1~#3 은 다음 시연을 위해 닫았다(머지 안 함). 이후 실행에서는 앞서 사람에게 넘겼던 HTML→JSON 파싱 에러(WEB-J)를 fixable 로 판정해
+[#4](https://github.com/merrybugmas/demo-web/pull/4) (`/api/notice` 응답이 HTML 일 때 JSON.parse 방어)를 열었다. 같은 이슈도 실행마다 판정이 달라질 수 있어, PR 은 열기만 하고 머지는 사람이 한다.
+
+**Codex 리뷰 추가 후 (2026-11-27)**: 같은 7건으로 다시 돌려 fixable 3건을 Codex 가 모두 승인해 [#5](https://github.com/merrybugmas/demo-web/pull/5) · [#6](https://github.com/merrybugmas/demo-web/pull/6) · [#7](https://github.com/merrybugmas/demo-web/pull/7) 이 열렸다. PR 본문에 리뷰 근거가 붙는다 (예: "쿠폰이 null 이면 할인율을 0으로 처리해 오류를 막고, 정상 숫자 할인율의 계산은 유지한다"). 리뷰는 건당 약 50초, OpenAI 호출 10회.
+
+**Codex 리뷰어 평가** ([docs/eval/review-codex.md](docs/eval/review-codex.md)): 맞는 패치 5개·틀린 패치 6개로 4번 돌려, Codex 가 답한 판정 19건 중 18건이 정답(틀린 패치는 답한 12건 모두 반려). 다만 실행의 약 절반은 Codex 가 답 없이 멈춰 시간 초과였다. 그래서 답이 없으면 PR 을 열지 않고 사람에게 넘긴다.
 
 ### 병정에게 묻기
 AI 가 켜져 있으면 병정이 질문에도 답한다. 명령 해석에 최근 처리 기록 15건과 누적 통계를 같이 넘긴다.
@@ -256,7 +280,7 @@ AI 가 켜져 있으면 병정이 질문에도 답한다. 명령 해석에 최�
 ## 더 연동할 때
 - 트래픽: 지금은 서버 한 대의 `/metrics` 를 직접 읽는다. 여러 서버를 합치려면 Grafana(또는 Prometheus) 쿼리 결과를 읽게 바꾼다 (아직 안 했다)
 - 트리아지 입력을 이슈 제목에서 스택트레이스·관련 소스까지 넓힌다
-- 병정의 review 는 아직 연출이다(실제 PR 은 사람이 리뷰한다). 병정 하나를 sentry-bot(Codex) 런 하나에 붙이면 더 큰 수정도 맡길 수 있다
+- 실연동 PR 의 review 는 Codex 가 하고, mock 이슈의 review 는 연출이다. 병정 하나를 sentry-bot(Codex) 수정 런 하나에 붙이면 여러 파일에 걸친 큰 수정도 맡길 수 있다
 
 ## 라이선스
 MIT — [LICENSE](LICENSE)

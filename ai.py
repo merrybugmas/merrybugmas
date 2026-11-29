@@ -26,10 +26,12 @@ import time
 import urllib.error
 import urllib.request
 
+import knowledge
+
 DEFAULT_MODEL = "gpt-5-mini"
 
 KINDS = ["fixable", "noise", "needs-human"]
-INTENTS = ["catch", "noise", "human", "rest", "go", "report", "answer", "unknown"]
+INTENTS = ["catch", "noise", "human", "proceed", "rest", "go", "report", "answer", "unknown"]
 
 ORDER_SCHEMA = {
     "type": "object",
@@ -62,6 +64,19 @@ BRIEF_SCHEMA = {
     },
 }
 
+REPORT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["title", "summary", "causes", "human_todo", "next_steps"],
+    "properties": {
+        "title": {"type": "string"},
+        "summary": {"type": "array", "items": {"type": "string"}},
+        "causes": {"type": "array", "items": {"type": "string"}},
+        "human_todo": {"type": "array", "items": {"type": "string"}},
+        "next_steps": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
 LEVERS = ["cache", "capacity", "waitroom", "human", "none"]
 TRAFFIC_SCHEMA = {
     "type": "object",
@@ -84,16 +99,18 @@ intent:
   catch  = 그 쥐(이슈)를 잡아 고쳐라 / 먼저 처리해라
   noise  = 그 쥐는 noise 다, 쫓아내라
   human  = 그 쥐는 사람(담당자)에게 넘겨라
+  proceed = 팀 문의(mice 의 ask: true)로 멈춘 쥐를, 담당 팀 확인이 끝났으니 고쳐라 ("정산팀 확인 완료, 진행해")
+            사람이 팀 확인을 마쳤다고 분명히 말했을 때만 고른다. 확인했다는 말이 없으면 proceed 가 아니다
   rest   = 복귀·대기·쉬어라
   go     = 출동·재개해라
   report = 지금 뭐 하는지 보고해라
   answer = 질문이다 ("가장 큰 에러가 뭐였어?", "몇 마리 잡았어?", "PR 뭐 올렸어?" 등). 상황 JSON 으로 답한다
   unknown = 위에 해당하지 않음 (인사·칭찬·잡담 등)
-issue_id: catch/noise/human 이면 상황의 mice 중 하나의 id 를 그대로 쓴다.
+issue_id: catch/noise/human/proceed 이면 상황의 mice 중 하나의 id 를 그대로 쓴다.
   "제일 오래된 쥐", "검색 쪽 503 에러", "null 에러 난 거"처럼 묘사로 가리키면 mice 의 title·age_s·state 로 골라낸다.
   가리키는 쥐가 없으면 "".
 reply: 병정이 할 짧은 대답(한국어, 씩씩한 병정 말투). 보통 40자 이내.
-  intent 가 answer 면 상황의 history(처리한 쥐: outcome fixed=고침 / noise=쫓아냄 / human=담당자에게 넘김,
+  intent 가 answer 면 상황의 history(처리한 쥐: outcome fixed=고침 / noise=쫓아냄 / human=담당자에게 넘김 / ask=비즈니스 규칙 때문에 담당 팀에 문의 중,
   pr 은 실제로 연 GitHub PR 번호)·stats·mice 를 근거로 사람에게 말하듯 1~2문장, 80자 이내로 답한다.
   - 필드 이름(history, stats, fixed, mice 등)이나 JSON 을 그대로 읽지 말고 우리말로 풀어 쓴다
   - 에러는 제목을 통째로 읽지 말고 무엇이 문제인지 짧게 (예: "결제 확인 API 500 에러")
@@ -103,13 +120,28 @@ reply: 병정이 할 짧은 대답(한국어, 씩씩한 병정 말투). 보통 4
   "가장 큰/심각한 에러"는 사람에게 넘긴 것(human)을 먼저, 없으면 가장 많이 나온 에러를 말한다.
 """
 
-TRIAGE_PROMPT = """너는 sentry-bot 의 트리아지 담당이다. 프론트엔드 서비스의 Sentry 이슈 하나를 보고 판정한다.
+TRIAGE_PROMPT = """너는 sentry-bot 의 트리아지 담당이다. 웹 서비스의 Sentry 이슈 하나를 보고 판정한다.
+보통은 프론트엔드(브라우저) 에러이고, 입력에 "계층: 서버" 가 있으면 그 서비스의 서버(Python 등)에서 난 에러다.
 kind:
-  fixable     = 우리 레포 코드의 버그라서 코드 수정 MR 로 고칠 수 있다 (타입 오류, null 접근, 미지원 API 사용 등)
-  noise       = 레포 밖 출처라 고칠 게 없다 (브라우저 확장, 광고·서드파티 스크립트, 배포 직후 청크 로딩 실패 같은 일시적 네트워크 오류)
-  needs-human = 백엔드 장애·보안·인프라·정책 판단이 필요해 사람이 봐야 한다 (5xx API 오류, 보안 정책 위반, 런타임 변조 등)
+  fixable     = 우리 레포 코드의 버그라서 코드 수정 MR 로 고칠 수 있다 (타입 오류, null 접근, 미지원 API 사용 등.
+                서버면 우리 서버 코드의 KeyError·TypeError·ZeroDivisionError 같은 로직 버그)
+  noise       = 레포 밖 출처라 고칠 게 없다 (브라우저 확장, 광고·서드파티 스크립트, 배포 직후 청크 로딩 실패 같은 일시적 네트워크 오류.
+                서버면 손님이 먼저 연결을 끊은 BrokenPipe·ConnectionReset)
+  needs-human = 백엔드 장애·보안·인프라·정책 판단이 필요해 사람이 봐야 한다 (5xx API 오류, 보안 정책 위반, 런타임 변조 등.
+                서버면 DB 잠김·외부 서버 연결 거절 같은 인프라 장애)
 reason: 판정 근거 (한국어, 35자 이내)
 fix: fixable 이면 MR 제목으로 쓸 수정 요약 (한국어, 30자 이내). 아니면 "".
+"""
+
+REPORT_PROMPT = """너는 장애 대응이 끝난 뒤 사후 보고서(포스트모템) 초안을 쓰는 운영 담당이다.
+입력 JSON 은 대시보드가 기록한 사실뿐이다: history(처리한 Sentry 이슈: outcome fixed/noise/human/ask(비즈니스 규칙으로 팀 문의), 판정 근거 note, PR),
+prs(병정이 연 PR 과 Codex 리뷰 근거), elf_actions(트래픽 대응 레버 조치와 결과), stats, traffic.
+입력에 없는 사실·숫자는 지어내지 않는다. 숫자는 입력에서 그대로 옮긴다.
+title: 보고서 제목 (한국어, 40자 이내)
+summary: 무슨 일이 있었고 어떻게 대응했는지 2~4줄 (각 60자 이내)
+causes: 이슈를 원인별로 묶은 2~4줄 (예: "프론트 null 접근 3건 - PR 로 수정")
+human_todo: 사람이 해야 할 일 (needs-human 이슈, 열린 PR 리뷰·머지, 번호표 승인 등). 없으면 빈 배열
+next_steps: 재발 방지·개선 제안 2~3줄
 """
 
 BRIEF_PROMPT = """너는 온콜 운영자를 돕는 브리핑 담당이다. 대시보드 현황 JSON 을 보고 지금 상황을 짚어 준다.
@@ -120,10 +152,11 @@ advice: 운영자가 지금 하면 좋을 일 한 줄 (45자 이내). 병정 명
 """
 
 TRAFFIC_PROMPT = """너는 크리스마스 마켓 상점의 엘프 점원이자 트래픽 대응 에이전트다. 웹 서버에 요청이 몰려 경보가 울렸다.
-상황 JSON 을 보고 지금 당길 레버를 하나 고른다.
+규칙이 방금 레버 하나(just_pulled)를 당겼다. 상황 JSON 을 보고, 그것으로 부족하면 다음에 당길 레버를 하나 고른다.
   load: rps ÷ 처리 가능량 추정 (1 이상이면 넘침), rps·peak_rps, error_pct(5xx %), latency_ms(평균 응답),
   waiting(슬롯을 기다리는 요청 수), levers(지금 레버 상태), tried(이번 경보에서 이미 당긴 레버), api_errors(5xx 가 과부하 때문이 아닐 수 있음)
 lever:
+  (levers 는 just_pulled 를 당긴 뒤의 상태다. just_pulled 만으로 충분해 보이면 none)
   cache     = 느린 API 응답 캐시를 켠다. 응답 시간이 높고 캐시가 꺼져 있을 때 먼저. 위험 낮음
   capacity  = 처리 슬롯(계산대)을 늘린다. 캐시 뒤에도 넘치거나 waiting 이 쌓일 때. 최대 8
   waitroom  = 번호표: 넘치는 요청을 기다리게 두지 않고 429 로 돌려보낸다. 다른 레버로 안 될 때 최후 수단 (사람 승인 필요)
@@ -238,7 +271,8 @@ class Brain:
         if not path or kind != "triage":
             return
         line = json.dumps({"kind": kind, "key": payload["title"], "model": self.model,
-                           "at": time.strftime("%Y-%m-%d"), "result": res}, ensure_ascii=False)
+                           "at": time.strftime("%Y-%m-%d"), "result": res,
+                           "knowledge": knowledge.brief(payload.get("knowledge"))}, ensure_ascii=False)
         with self.lock, open(path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
 
@@ -252,9 +286,22 @@ class Brain:
 
     def triage(self, p):
         user = "서비스: %s\n이슈 ID: %s\n제목: %s" % (p.get("service") or "-", p["id"], p["title"])
+        if p.get("culprit"):
+            user += "\n위치: " + p["culprit"]
+        if p.get("event_context"):
+            user += "\n대표 이벤트: " + json.dumps(p["event_context"], ensure_ascii=False)
+        user += knowledge.notes(p.get("knowledge"))
+        if p.get("layer") == "server":  # 서버 에러일 때만 한 줄 (프론트 이슈의 입력은 예전과 같다)
+            user += "\n계층: 서버"
         r = self.ask(TRIAGE_PROMPT, user, "sentry_triage", TRIAGE_SCHEMA)
         kind = _choice(r.get("kind"), KINDS, "kind")
         return {"kind": kind, "reason": _str(r.get("reason")), "fix": _str(r.get("fix")) if kind == "fixable" else ""}
+
+    def report(self, p):
+        r = self.ask(REPORT_PROMPT, json.dumps(p, ensure_ascii=False), "postmortem", REPORT_SCHEMA)
+        lines = lambda k: [_str(x) for x in r.get(k) or [] if _str(x)][:6]  # noqa: E731
+        return {"title": _str(r.get("title")), "summary": lines("summary"), "causes": lines("causes"),
+                "human_todo": lines("human_todo"), "next_steps": lines("next_steps")}
 
     def brief(self, p):
         r = self.ask(BRIEF_PROMPT, json.dumps(p, ensure_ascii=False), "ops_brief", BRIEF_SCHEMA)

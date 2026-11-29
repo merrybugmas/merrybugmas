@@ -18,9 +18,9 @@
 ## 2. 동작 흐름
 
 ```
-idle(감시) ──경보 2초 이상──▶ 판단 ──▶ 레버 당김 ──▶ watch(10초 지켜봄) ──▶ 숫자 비교
-   ▲                          │                                        │
-   │                 AI 면 think(최대 12초)                    아직 밀림 → 다음 레버
+idle(감시) ──경보 2초 이상──▶ 규칙이 바로 첫 레버 ──▶ watch(10초 지켜봄) ──▶ 숫자 비교
+   ▲                          │ (동시에 AI 에게 "다음은?")             │
+   │                          │                          아직 밀림 → AI 가 고른 다음 레버 (없으면 규칙)
    │                          │                                        │
    │              번호표면 ask(사람 승인 대기, 60초 넘으면 담당자 호출)   해소 → ✅ idle
    │
@@ -58,16 +58,30 @@ idle(감시) ──경보 2초 이상──▶ 판단 ──▶ 레버 당김 �
 | 캐시 + 슬롯 4 | 0% | 0% | 25ms |
 | 번호표만 | 0% | 35% | 150ms |
 
+실제 OpenAI 판단 포함 (`python3 tools/elf_live_eval.py`, 25 → 110 rps, 2026-11-27, 각 1회 측정):
+
+| | ① AI 답을 기다린 뒤 당김 (이전) | ② 규칙이 바로 당기고 AI 는 다음 조치를 동시에 (지금) |
+|---|---|---|
+| 경보 → 첫 레버 | 약 3초 (AI 대기) | 1초 안 |
+| 첫 레버 | AI: 🎁 캐시 (규칙과 같음) | 규칙: 🎁 캐시 |
+| 두 번째 레버 | 규칙: 🧾 계산대 4 | **AI: 🧾 계산대 4** — "대기 115건·용량 2로 부족해 보임" |
+| 5xx 최고치 | 33.1% | **19.6%** |
+| 경보 → 해소 | 24초 (5xx 30→0%, 응답 997→65ms) | 22초 (5xx 16→0%, 응답 996→61ms) |
+| OpenAI 호출 | 1회 | 1회 |
+
+①에서 AI 는 규칙과 같은 레버를 고르면서 답을 기다린 3초 동안 5xx 가 3→30% 로 올랐다. 그래서 ②로 바꿨다: 위험이 낮은 첫 조치는 규칙이 기다리지 않고 하고, AI 는 그 사이 "이걸로 부족하면 다음은?"을 판단해 근거와 함께 남긴다.
+
 엘프 자동 대응 전체 (25 → 110 → 25 rps, AI 끄고 규칙): 6초 경보 → 캐시 → 16초 계산대 4 → 26초 해소(5xx 16.9→0.1%, 응답 994→76ms) → 급증 끝나고 계산대·캐시 원복.
 
 ## 4. AI 판단 (OpenAI, 크레딧 보호)
 
-- 경보마다 **첫 판단만** OpenAI 에 묻는다. 같은 경보의 다음 판단은 규칙이다
-- 요청 1번 = HTTP 1번 (재시도 없음). 보내는 것: `load · rps · peak_rps · error_pct · latency_ms · waiting · api_errors · levers · tried · max_capacity · source`
+- 경보가 울리면 **규칙이 바로 첫 레버를 당기고**, 동시에 OpenAI 에 "방금 당긴 레버(`just_pulled`)로 부족하면 다음은?"을 묻는다 (경보마다 1회). 10초 뒤에도 밀리면 AI 가 고른 레버를 먼저 쓰고, 그다음은 규칙이다
+- 요청 1번 = HTTP 1번 (재시도 없음). 보내는 것: `load · rps · peak_rps · error_pct · latency_ms · waiting · api_errors · levers · tried · just_pulled · max_capacity · source`
 - 응답 스키마 `traffic_lever`: `{"lever": cache|capacity|waitroom|human|none, "reason": "...", "say": "..."}`
 - 한 번 실행에 `XMAS_AI_TRAFFIC_MAX`(기본 5)회까지. 판(서비스)을 바꿔도 이어서 센다. 다 쓰면 로그에 "AI 예산 다 씀" 후 규칙으로
-- AI 가 이미 쓴 레버를 고르거나, 실패하거나, 12초 안에 답이 없으면 규칙으로
-- `--replay`(녹화 재생)·`--no-ai`·키 없음이면 묻지 않는다
+- AI 가 이미 쓴 레버나 `none` 을 고르면 "지금 조치로 지켜보자"로 기록하고, 실패하면 규칙대로 계속한다. 답이 늦어도 기다리지 않는다
+- AI 의 제안은 `actions[].ai` 에 남는다 (예: `"capacity: 대기 115·용량 2로 부족해 보임"`)
+- mock 모드(기본, `--ai` 없음)·`--replay`(녹화 재생)·`--no-ai`·키 없음이면 묻지 않는다
 - 엘프에게 하는 채팅 명령은 키워드로만 처리한다 (OpenAI 0회)
 
 ## 5. 채팅 명령 (`./market tell 엘프 <말>`)
@@ -86,7 +100,7 @@ idle(감시) ──경보 2초 이상──▶ 판단 ──▶ 레버 당김 �
 
 ```json
 {
-  "state": "watch",              // idle 감시 / think AI 판단 / ask 승인 대기 / watch 효과 확인 / flag 담당자 호출 / cool / off
+  "state": "watch",              // idle 감시 / think AI 판단 / ask 승인 대기 / watch 효과 확인 / flag 담당자 호출 / cool 조치 뒤 잠깐 대기 / off
   "auto": true,
   "levers": {"cache": true, "capacity": 4, "waitroom": false},
   "base":   {"cache": false, "capacity": 2, "waitroom": false},   // 원복 기준 (실서버는 처음 읽은 값)
@@ -116,4 +130,4 @@ cd ~/merrybugmas && python3 xmas_market.py --live         # 또는 패널: /merr
 ./market tell 엘프 보고
 ```
 
-mock 으로만 볼 때: `python3 xmas_market.py --no-ai` → 🎄 트래픽 → `t`(급증). 엘프가 같은 순서로 대응한다.
+mock 으로만 볼 때(OpenAI 0회): `python3 xmas_market.py` → 🎄 트래픽 → `t`(급증). 엘프가 같은 순서로 대응한다.
