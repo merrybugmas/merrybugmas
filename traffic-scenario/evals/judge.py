@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -56,7 +57,7 @@ def relay(phase, message):
     (ROOT / "data").mkdir(exist_ok=True)
 
     with (ROOT / "data" / "progress.jsonl").open("a") as file:
-        file.write(json.dumps({"phase": phase, "message": message}, ensure_ascii=False) + "\n")
+        file.write(json.dumps({"at": time.time(), "phase": phase, "message": message}, ensure_ascii=False) + "\n")
 
     control, data = os.getenv("MBM_RELAY_CONTROL"), os.getenv("MBM_RELAY_DATA")
     # 수정하는 동안 운영 쪽 유입이 이어져 실험이 바뀌므로 보낼 때마다 가장 최근 실험을 찾음

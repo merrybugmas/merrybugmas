@@ -13,6 +13,8 @@ case "${1:-help}" in
     # 상품 DB가 없을 때만 만든다. 100만 건이라 처음 한 번은 시간이 걸린다
     [ -f "$MBM_DATA_DIR/catalog.sqlite" ] || "$PYTHON" -B -m backend seed
     "$PYTHON" -B -m agent_bridge scenario "$1"
+    # --replay를 붙이면 화면의 f와 p 키가 Codex 대신 녹화해 둔 수정 과정을 재생한다
+    if [ "${2:-}" = "--replay" ]; then export MBM_REPAIR_REPLAY=1; fi
     ./run.sh
     ;;
   surge)
@@ -35,9 +37,9 @@ case "${1:-help}" in
     "$PYTHON" -B -m pytest -q -p no:cacheprovider
     ;;
   *)
-    echo './demo a|b|c   출발 상태를 맞추고 서버와 화면을 켠다'
+    echo './demo a|b|c   출발 상태를 맞추고 서버와 화면을 켠다. --replay를 붙이면 f와 p 키가 녹화해 둔 수정 과정을 무료로 재생한다'
     echo './demo surge   켜져 있는 화면에 무작위 고객 급증을 보낸다'
-    echo './demo codex   시험 서버를 따로 켜서 Codex가 고치게 하고 PR 내용을 준비한다 (유료). --publish를 붙이면 초안 PR로 올린다'
+    echo './demo codex   시험 서버를 따로 켜서 Codex가 고치게 하고 PR 내용을 준비한다 (유료). --publish를 붙이면 초안 PR로 올린다. 성공하면 녹화가 남고 --replay를 붙이면 그 녹화를 무료로 재생한다'
     echo './demo pr      채택된 수정으로 올릴 PR 내용을 보여 준다. --publish를 붙이면 실제로 올리고 --draft를 함께 붙이면 초안으로 올린다'
     echo './demo celebrate  켜져 있는 화면에 축하 연출을 띄운다. --preview를 붙이면 서버 없이 연출만 본다'
     echo './demo test    테스트를 실행한다'

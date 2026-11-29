@@ -154,7 +154,7 @@ class Session:
             now = time.monotonic()
             if self.armed[0] != publish or now - self.armed[1] > 5:
                 self.armed = (publish, now)
-                self.message = ('Codex 수정 후 초안 PR 등록' if publish else 'Codex 수정') + ': 유료 실행입니다. 5초 안에 같은 키를 한 번 더 누르면 시작합니다.'
+                self.message = ('Codex 수정 후 초안 PR 등록' if publish else 'Codex 수정') + (': 녹화 재생입니다.' if os.getenv('MBM_REPAIR_REPLAY') else ': 유료 실행입니다.') + ' 5초 안에 같은 키를 한 번 더 누르면 시작합니다.'
                 return
             self.armed = (None, 0.0)
             # 화면이 멈추지 않도록 별도 프로세스로 실행하고 출력은 데이터 폴더의 기록 파일에 남김

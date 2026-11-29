@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from agent_bridge import __main__ as entry
 from agent_bridge import guard
 from evals import judge, make_workspace, repair, runner, score_run
@@ -209,3 +211,36 @@ def test_judge_records_what_it_ran_and_celebration_carries_a_private_token(tmp_p
     repair.notifier("http://127.0.0.1:9", prod)("celebrating", "PR")
     value = json.loads((prod / "repair-summary.json").read_text())
     assert value["passed"] and value["celebrate"].startswith("msg-")
+
+
+def test_repair_recording_replays_progress_without_codex(tmp_path, monkeypatch):
+    monkeypatch.setattr(repair, "TAPE", tmp_path / "recordings" / "repair.json")
+    judge_data = tmp_path / "judge" / "data"
+    judge_data.mkdir(parents=True)
+    (judge_data / "progress.jsonl").write_text(json.dumps({"at": 130.0, "phase": "modifying", "message": "가설: 전체 조회"}, ensure_ascii=False) + "\n")
+    tape = [{"at": 100.0, "phase": "analyzing", "message": "시험 서버 준비"}, {"at": 160.0, "phase": "celebrating", "message": "PR로 올렸습니다."}]
+    repair.record(tape, 100.0, {"judge": str(tmp_path / "judge")}, {"passed": True, "before": 0.44, "after": 1.0, "pr": "https://example.test/pr/1", "celebrate": "msg-old"})
+    saved = json.loads(repair.TAPE.read_text())
+    assert [(s["at"], s["phase"]) for s in saved["steps"]] == [(0.0, "analyzing"), (30.0, "modifying"), (60.0, "celebrating")]
+
+    prod = tmp_path / "prod"
+    (prod / "runs" / "run-1").mkdir(parents=True)
+    (prod / "runs" / "run-1" / "config.json").write_text("{}")
+    waits = []
+    out = repair.replay(prod, "http://127.0.0.1:9", confirm=False, speed=2.0, wait=waits.append)
+    summary = json.loads((prod / "repair-summary.json").read_text())
+    # 수정만 요청한 재생은 축하 신호를 보내지 않고 녹화임을 요약에 표시
+    assert waits == [0.0, 15.0] and not out["celebrated"] and "celebrate" not in summary and summary["pr"].startswith("(녹화) ")
+
+    out = repair.replay(prod, "http://127.0.0.1:9", confirm=True, speed=2.0, wait=waits.append)
+    assert out["celebrated"] and json.loads((prod / "repair-summary.json").read_text())["celebrate"].startswith("msg-")
+
+    repair.TAPE.unlink()
+    with pytest.raises(SystemExit):
+        repair.replay(prod, "http://127.0.0.1:9")
+
+
+def test_hypothesis_picks_the_sentence_that_states_it():
+    notes = ["첫 실험 성공률 9%", "기준 성공률 40%, 38%. 가설은 전체 스캔이 슬롯을 점유한다는 것입니다. 예상: 99% 이상"]
+    assert repair.hypothesis(notes) == "전체 스캔이 슬롯을 점유한다는 것입니다"
+    assert repair.hypothesis(["가설: 연결을 매번 연다. 예상"]) == "연결을 매번 연다" and repair.hypothesis(["없음"]) == ""

@@ -6,3 +6,4 @@ data/
 *.pyc
 .runtime/
 .env
+*.mov

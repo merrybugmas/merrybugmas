@@ -81,6 +81,11 @@ def publish(data_dir, confirm=False, draft=False, sh=run, diff=None):
     if not confirm:
         return {"published": False, "dry_run": True, **plan}
 
+    # 기본 브랜치에서 실행하면 에이전트의 수정 PR이 곧바로 기본 브랜치를 향하므로 대상을 직접 정했을 때만 올림
+    if plan["base"] in ("main", "master") and not os.getenv("XMAS_FIX_BASE", "").strip():
+        raise SystemExit(json.dumps({"error": "BASE_REQUIRED", "base": plan["base"],
+                                     "message": "기본 브랜치에서는 XMAS_FIX_BASE로 PR 대상 브랜치를 지정해야 올립니다."}, ensure_ascii=False))
+
     work = tempfile.mkdtemp(prefix="perf-pr-")
 
     try:

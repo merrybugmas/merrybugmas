@@ -742,6 +742,16 @@ class TrafficFrontendTests(unittest.TestCase):
         self.assertIn('시험 서버 44% → 100%', frame)
         self.assertIn('원인: 전체 조회', frame)
 
+    # 화면을 여러 번 그려도 하늘의 눈과 별이 줄어들지 않음
+    def test_snow_and_stars_stay_after_many_frames(self):
+        world = TrafficWorld(Session('http://127.0.0.1:8000'))
+        compose(world, 180, 46)
+        snow, stars = len(world.snow), len(world.stars)
+        for _ in range(30):
+            compose(world, 180, 46)
+        self.assertGreater(snow, 100)
+        self.assertEqual((len(world.snow), len(world.stars)), (snow, stars))
+
 
 if __name__ == '__main__':
     unittest.main()

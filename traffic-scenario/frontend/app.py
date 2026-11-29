@@ -57,11 +57,14 @@ class TrafficWorld(ui.World):
 
     # 트리 양쪽에 같은 크기의 상점과 병정 공간 배치
     def layout(self, width, height):
+        resized = (width, height) != (self.w, self.sh)
         super().layout(width, height)
         if height >= 25:
             self.gpx = min(self.gpx, max(6, (self.bottom - 42) // 2 * 2))
         # 눈은 셋 중 둘을, 별은 절반을 남겨 하늘이 지저분하지 않으면서 고르게 날리게 함
-        self.snow, self.stars = [f for i, f in enumerate(self.snow) if i % 3], self.stars[::2]
+        # 공통 화면은 크기가 바뀔 때만 눈을 새로 만들므로 그때만 솎아 냄. 매번 솎으면 눈이 금방 사라짐
+        if resized:
+            self.snow, self.stars = [f for i, f in enumerate(self.snow) if i % 3], self.stars[::2]
         self.tree_cx = (width - 1) // 2
         self.gate_x = self.tree_cx + 2
         # 안내소를 글자 칸에 맞춰 그리도록 짝수 줄에서 시작

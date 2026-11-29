@@ -107,6 +107,6 @@ traffic-scenario/
 .venv/bin/python -B -m pytest -q
 ```
 
-백엔드 38개와 트래픽 프론트 38개 테스트를 실행한다. 옆 패널은 기존 JSON 프레임 형식을 사용한다. 자동 성능 개선 에이전트 실행은 별도 연결이 필요하다.
+전체 테스트를 실행한다. 옆 패널은 기존 JSON 프레임 형식을 사용한다. Codex 수정은 `f`와 `p`로 실행하며 `./demo a --replay`로 켜면 녹화해 둔 수정 과정을 재생한다.
 
 터미널은 바뀐 줄만 출력한다. 동기 출력 지원 터미널에서는 한 화면 갱신을 묶어 중간 프레임 노출을 줄인다. [xterm.js 동기 출력 문서](https://xtermjs.org/docs/api/terminal/interfaces/imodes/#readonly-synchronizedoutputmode)를 참고한다. 실제 VS Code 화면에서의 최종 깜빡임 여부는 터미널 버전과 렌더러에도 영향을 받는다.

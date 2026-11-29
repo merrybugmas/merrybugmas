@@ -391,3 +391,20 @@ def test_pr_is_opened_once_on_new_branch_without_merging(tmp_path, monkeypatch):
     (tmp_path / ".runtime" / "perf-prs.json").unlink()
     assert publish.publish(tmp_path, confirm=True, draft=True, sh=sh)["draft"]
     assert "--draft" in calls[-1]
+
+
+def test_pr_from_default_branch_needs_an_explicit_base(tmp_path, monkeypatch):
+    calls, sh = pr_setup(tmp_path, monkeypatch)
+
+    def on_main(argv, cwd, timeout=90):
+        return "main\n" if argv[:2] == ["git", "rev-parse"] else sh(argv, cwd, timeout)
+
+    assert publish.publish(tmp_path, sh=on_main)["dry_run"]
+
+    with pytest.raises(SystemExit):
+        publish.publish(tmp_path, confirm=True, sh=on_main)
+
+    assert not any(c[:2] in (["git", "push"], ["gh", "pr"]) for c in calls)
+    monkeypatch.setenv("XMAS_FIX_BASE", "main")
+    monkeypatch.setattr(publish.subprocess, "run", lambda *a, **k: None)
+    assert publish.publish(tmp_path, confirm=True, sh=on_main)["base"] == "main"
