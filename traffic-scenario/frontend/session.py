@@ -21,6 +21,27 @@ STATES = {'received': '접수', 'queued': '대기', 'processing': '안내 중', 
           'timeout': '시간 초과', 'connection_error': '연결 오류'}
 # PR 등록 축하 연출을 보여 주는 시간(초)
 CELEBRATION_S = 15
+# 오른쪽 칸에 순서대로 보여 줄 수정 단계
+STEPS = [('analyzing', '조사'), ('modifying', '수정'), ('restarting', '재시작'), ('testing', '시험'), ('comparing', '비교'), ('finished', '완료')]
+# 성공률을 영상에서도 읽히게 크게 그리는 글자 모양
+BIG = {'0': ('███', '█ █', '█ █', '█ █', '███'), '1': (' █ ', '██ ', ' █ ', ' █ ', '███'), '2': ('███', '  █', '███', '█  ', '███'),
+       '3': ('███', '  █', '███', '  █', '███'), '4': ('█ █', '█ █', '███', '  █', '  █'), '5': ('███', '█  ', '███', '  █', '███'),
+       '6': ('███', '█  ', '███', '█ █', '███'), '7': ('███', '  █', '  █', '  █', '  █'), '8': ('███', '█ █', '███', '█ █', '███'),
+       '9': ('███', '█ █', '███', '  █', '███'), '%': ('█ █', '  █', ' █ ', '█  ', '█ █')}
+
+
+# 숫자와 퍼센트 기호를 다섯 줄 높이의 큰 글자로 변환
+# 블록 글자는 터미널에서 칸 사이가 벌어져 보이므로 칸의 바탕색을 채워 끊기지 않게 그림
+def big_text(text, color):
+    rows = []
+    for row in range(5):
+        segments = []
+        for ch in text:
+            for dot in BIG[ch][row]:
+                segments.append(('  ', color, False, color) if dot != ' ' else ('  ', 230))
+            segments.append((' ', 230))
+        rows.append(segments)
+    return rows
 CATEGORIES = {'cookie': '쿠키', 'gift': '선물', 'ornament': '장식', 'hot_choco': '핫초코', 'toy': '장난감'}
 ROOT = Path(__file__).resolve().parents[1]
 LIMITS = ROOT / 'agent_bridge' / 'limits.json'
@@ -82,6 +103,9 @@ class Session:
         self.guide = False
         self.repair = None
         self.armed = (None, 0.0)
+        self.phase = 'idle'
+        self.summary = None
+        self.summary_seen = time.time()
         self.thread = None
 
     # 백그라운드 조회 시작
@@ -143,6 +167,19 @@ class Session:
     def repairing(self):
         return bool(self.repair and self.repair.poll() is None)
 
+    # Codex 수정이 끝나며 남긴 결과 요약을 새로 생겼을 때만 읽음
+    def load_summary(self):
+        path = Path(os.getenv('MBM_DATA_DIR', ROOT / 'data')) / 'repair-summary.json'
+        try:
+            changed = path.stat().st_mtime
+            if changed <= self.summary_seen:
+                return
+            value = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return
+        with self.lock:
+            self.summary, self.summary_seen = value, changed
+
     # Codex가 고치는 동안 유입이 끝나면 새 고객 급증을 이어서 보냄
     def keep_load(self):
         if not self.repairing() or not self.complete():
@@ -194,6 +231,7 @@ class Session:
                         self.jobs.task_done()
                 self.poll()
                 self.keep_load()
+                self.load_summary()
                 with self.lock:
                     self.error = None
             except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -238,6 +276,7 @@ class Session:
                 self.message = '같은 요청 계획으로 재실험합니다.' if action == 'replay' else '실제 상품 검색 부하를 시작합니다.'
                 if not self.repairing():
                     self.agent = '외부 성능 개선 에이전트의 진행 이벤트를 기다립니다.'
+                    self.phase, self.summary = 'idle', None
         elif action == 'stop':
             if not self.run_id or (self.run and self.run['status'] not in ('pending', 'running', 'stopping')):
                 with self.lock:
@@ -286,6 +325,7 @@ class Session:
                     self.requests[rid] = request
                 elif kind == 'agent.progress':
                     self.agent = PHASES[data['phase']] + ': ' + data['message']
+                    self.phase = data['phase']
                     if data['phase'] == 'celebrating':
                         self.celebrate_until = time.monotonic() + CELEBRATION_S
                 elif kind == 'log' and data['source'] != 'target':
@@ -341,7 +381,8 @@ class Session:
         with self.lock:
             return {'server': self.url, 'run_id': self.run_id, 'baseline_run_id': self.baseline, 'run': copy.deepcopy(self.run),
                     'busy': self.busy, 'error': self.error, 'message': self.message, 'agent': self.agent,
-                    'peak_waiting': self.peak_waiting, 'selected': self.selected, 'detail': copy.deepcopy(self.detail), 'comparison': copy.deepcopy(self.comparison)}
+                    'peak_waiting': self.peak_waiting, 'phase': self.phase, 'summary': copy.deepcopy(self.summary), 'repairing': self.repairing(),
+                    'selected': self.selected, 'detail': copy.deepcopy(self.detail), 'comparison': copy.deepcopy(self.comparison)}
 
     # 실제 대기 고객을 기존 픽셀 캐릭터로 표현
     def update(self, world, dt, ui):
@@ -566,13 +607,48 @@ class Session:
             return outcome != 'success'
         return request.get('server_status') in ('failed', 'cancelled')
 
+    # 오른쪽 칸 맨 위에 큰 성공률과 수정 단계와 결과 요약 표시
+    def headline(self, state, counts):
+        done = counts['success'] + counts['failed']
+        rate = round(counts['success'] * 100 / done) if done else None
+        color = 245 if rate is None else 46 if rate >= 99 else 196
+        lines = [[('운영 서버  제때 답을 받은 고객', 230, True)]]
+        lines += big_text(f'{rate}%' if rate is not None else '0%', color)
+        lines.append('')
+        current = [name for name, _ in STEPS].index(state['phase']) if state['phase'] in dict(STEPS) else -1
+        if state['phase'] == 'celebrating':
+            current = len(STEPS) - 1
+        steps = []
+        for index, (_, label) in enumerate(STEPS):
+            # 지난 단계는 초록, 지금 단계는 밝은 바탕, 남은 단계는 흐리게 표시
+            steps.append((label, 16, True, 226) if index == current else (label, 46 if index < current else 244))
+            if index < len(STEPS) - 1:
+                steps.append(('›', 240))
+        lines.append(steps)
+        if state['phase'] == 'failed':
+            lines.append([('수정 실패 또는 채택 안 됨', 203, True)])
+        elif state['repairing']:
+            lines.append([('운영 서버는 그대로 두고', 159)])
+            lines.append([('시험 서버에서 검증하는 중', 159)])
+        summary = state['summary']
+        if summary:
+            lines.append('')
+            lines.append([(' 수정 결과 ', 16, True, 46 if summary.get('passed') else 203)])
+            if summary.get('before') is not None and summary.get('after') is not None:
+                lines.append([(f"시험 서버 {summary['before']:.0%} → {summary['after']:.0%}", 46, True)])
+            for label, key in (('원인', 'cause'), ('수정', 'fix'), ('PR', 'pr')):
+                if summary.get(key):
+                    lines.append(f"{label}: {summary[key]}")
+        lines.append('')
+        return lines
+
     # 선택 고객과 비교 결과를 기존 텍스트 형식으로 변환
     def panel(self, state):
         snapshot = state['run']
         if not snapshot:
             return ['버그마스 마켓 안내소', '', '평소 방문 또는 고객 급증을 선택하세요.', '', '머리 위 표시', '… 대기  ? 안내 중', '+ 완료  ! 실패']
         s, c, m = snapshot['server_counts'], snapshot['client_counts'], snapshot['metrics']
-        lines = ['마켓 현황', f"요청 {c['sent']}/{c['planned']}  미전송 {c['dropped']}",
+        lines = self.headline(state, c) + ['마켓 현황', f"요청 {c['sent']}/{c['planned']}  미전송 {c['dropped']}",
                  f"대기 {s['queued']}  안내 중 {s['processing']}", f"완료 {c['success']}  실패 {c['failed']}",
                  f"평균 {number(m['avg_response_ms'])}", f"p95 {number(m['p95_response_ms'])}",
                  f"실패율 {number(None if m['failure_rate'] is None else m['failure_rate'] * 100, '%')}",
@@ -689,14 +765,21 @@ class Session:
         panel = self.panel(state)
         if len(world.booths) < 8:
             panel.insert(1, '상점 8개: 터미널 폭 180열 이상')
-        rendered_panel = [part for line in panel for part in ui.wrap_cols(line, max(20, sidebar - 3), 3)]
+        rendered_panel = []
+        for line in panel:
+            # 색을 지정한 줄은 그대로 쓰고 글만 있는 줄은 칸 너비에 맞춰 나눔
+            if isinstance(line, list):
+                rendered_panel.append(line)
+            else:
+                rendered_panel += [[(part, 230)] for part in ui.wrap_cols(line, max(20, sidebar - 3), 3)]
         for i, line in enumerate(cv.lines()):
             if sidebar:
-                right = ui.seg_line([(' ' + (rendered_panel[i] if i < len(rendered_panel) else ''), 230)], sidebar, 234)
+                right = ui.seg_line([(' ', 230)] + (rendered_panel[i] if i < len(rendered_panel) else []), sidebar, 234)
                 line += right
             frame.append(line)
         if not sidebar:
-            detail = panel[panel.index('선택한 고객'):] if state['detail'] else panel[:info_height]
+            plain = [line for line in panel if isinstance(line, str)]
+            detail = plain[plain.index('선택한 고객'):] if state['detail'] else plain[:info_height]
             for line in detail[:info_height]:
                 frame.append(ui.seg_line([('  ' + line, 230)], width, 234))
             while len(frame) < 3 + scene_height + info_height:

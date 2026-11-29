@@ -16,6 +16,20 @@ import xmas_market as ui
 ROOT = Path(__file__).resolve().parents[1]
 
 
+# 영상에서도 알아볼 수 있게 따로 그린 큰 엘프. 빨간 방울 모자와 초록 옷
+# 화면의 글자 한 칸이 위아래 두 점이라 모양을 두 줄씩 같게 그려야 칸 안에 가로선이 생기지 않음
+ELF_ROWS = ["....R....", "...GGG...", "..GGGGG..", "..SSSSS..", "..SkSkS..", ".GGGGGGG.", "SGGGGGGGS", ".GGGGGGG.", "..kk.kk.."]
+ELF_BIG = [row for row in ELF_ROWS for _ in range(2)]
+# 걸을 때 번갈아 보여 줄 다리 모양
+ELF_STEP = [".kk...kk.", ".kk...kk."]
+ELF_BIG_PAL = {"R": 196, "G": 34, "S": 223, "k": 16}
+# 폭죽이 터지는 자리. 화면 너비와 높이에 대한 비율로 위아래 좌우에 고르게 배치
+FIREWORK_SPOTS = [(0.1, 0.15), (0.36, 0.55), (0.62, 0.2), (0.88, 0.65), (0.22, 0.85), (0.5, 0.4), (0.76, 0.9), (0.93, 0.3)]
+# 엘프 머리 위 말풍선에 단계마다 보여 줄 말
+ELF_SAYS = {'analyzing': '원인 찾는 중', 'modifying': '고치는 중', 'restarting': '서버 다시 켜는 중', 'testing': '시험하는 중',
+            'comparing': '전후 비교 중', 'finished': '수정 완료', 'celebrating': 'PR 등록!', 'failed': '다시 확인 필요'}
+
+
 class TrafficWorld(ui.World):
     # 기존 픽셀 자원으로 트래픽 전용 화면 준비
     def __init__(self, session):
@@ -93,19 +107,19 @@ class TrafficWorld(ui.World):
             self.draw_fireworks(canvas)
         return canvas
 
-    # PR 등록을 알리는 폭죽을 엘프 머리 위에서 쏘아 올려 하늘 전체에 표시
+    # PR 등록을 알리는 폭죽을 화면 전체에 고르게 표시
     def draw_fireworks(self, canvas):
-        ex, ey = self.tree_cx - 10, self.guide_top + 2
-        for burst in range(6):
+        ex, ey = self.tree_cx - 6 - len(ELF_BIG[0]), self.guide_top + 12 - len(ELF_BIG) - 3
+        for burst, (fx, fy) in enumerate(FIREWORK_SPOTS):
             # 폭죽마다 시작 시점을 어긋나게 해 번갈아 터지게 함
-            phase = ((self.t + burst * 0.45) % 2.7) / 2.7
-            cx = (burst + 1) * self.w // 7
-            cy = 8 + (burst * 11) % max(6, ey - 18)
-            # 처음에는 엘프 위에서 터질 자리까지 불꽃이 올라감
+            phase = ((self.t + burst * 0.37) % 2.7) / 2.7
+            cx, cy = int(self.w * fx), int(6 + (self.bottom - 10) * fy)
+            # 엘프보다 높이 터지는 폭죽은 엘프 위에서, 낮게 터지는 폭죽은 바로 아래 바닥에서 올라감
+            sx, sy = (ex, ey) if cy < ey else (cx, self.bottom)
             if phase < 0.3:
                 for tail in range(5):
                     rise = max(0.0, phase / 0.3 - tail * 0.04)
-                    canvas.set(int(ex + (cx - ex) * rise), int(ey + (cy - ey) * rise), 231 if tail == 0 else 226)
+                    canvas.set(int(sx + (cx - sx) * rise), int(sy + (cy - sy) * rise), 231 if tail == 0 else 226)
                 continue
             spread = (phase - 0.3) / 0.7
             radius = 3 + spread * 30
@@ -117,6 +131,39 @@ class TrafficWorld(ui.World):
                     continue
                 for step in (1.0, 0.8, 0.6, 0.4):
                     canvas.set(int(cx + math.cos(angle) * radius * step), int(cy + math.sin(angle) * radius * step), color)
+
+    # 안내소 옆의 큰 엘프를 수정 단계에 맞는 동작으로 표시
+    def draw_elf(self, canvas, left, ground):
+        phase = 'celebrating' if self.experiment.celebrating() else self.experiment.phase
+        beat = int(self.t * 4) % 2
+        dx = dy = 0
+        sprite, palette = ELF_BIG, ELF_BIG_PAL
+        if phase == 'celebrating':
+            dy = -4 * beat
+        elif phase in ('restarting', 'testing'):
+            # 서버를 다시 켜고 시험하는 동안 안내소 왼쪽 빈 곳을 넓게 오감
+            dx = -8 + int(math.sin(self.t * 2.5) * 6)
+            sprite = ELF_BIG[:-2] + (ELF_STEP if beat else ELF_BIG[-2:])
+        elif phase in ('analyzing', 'comparing'):
+            dy = -2 * beat
+        elif phase == 'failed':
+            # 채택되지 않으면 색을 죽이고 주저앉은 모습으로 표시
+            dy, palette = 2, {**ELF_BIG_PAL, 'G': 22, 'R': 88}
+        # 두 줄씩 그린 모양이 글자 칸과 어긋나지 않도록 짝수 줄에서 시작
+        top = ground - len(sprite) + dy
+        top -= top % 2
+        canvas.blit(sprite, left + dx, top, palette)
+        if phase == 'modifying':
+            # 코드를 고치는 동안 오른손의 망치를 올렸다 내림
+            lift = 4 * beat
+            canvas.rect(left + dx + 9, top + 12 - lift, 2, 2, 94)
+            canvas.rect(left + dx + 11, top + 10 - lift, 3, 4, 250)
+        if phase in ELF_SAYS:
+            # 흰 바탕의 굵은 글씨와 꼬리로 엘프가 하는 말임을 알 수 있게 표시
+            label = '  ' + ELF_SAYS[phase] + '  '
+            row = max(0, top // 2 - 2)
+            canvas.put(max(1, left + dx + 4 - ui.dw(label) // 2), row, label, 196 if phase == 'failed' else 16, 226 if phase == 'celebrating' else 231, True)
+            canvas.put(left + dx + 4, row + 1, '▼', 226 if phase == 'celebrating' else 231)
 
     # 대칭 노점과 중앙 트리 및 직원 한 명이 있는 안내소 표시
     def draw_market(self, canvas, top):
@@ -153,9 +200,7 @@ class TrafficWorld(ui.World):
         canvas.rect(x, y + 10, 13, 2, 180)
         sign = '버그마스 마켓 안내소'
         canvas.put(self.tree_cx - ui.dw(sign) // 2, y // 2 - 1, sign, 226, 22, True)
-        # PR이 등록되면 엘프가 제자리에서 뛰어오름
-        hop = 3 if self.experiment.celebrating() and int(self.t * 5) % 2 else 0
-        canvas.blit(ui.ELF_SPR, x - 5, y + 4 - hop, ui.ELF_PAL)
+        self.draw_elf(canvas, x - 4 - len(ELF_BIG[0]), y + 12)
         for person in self.queue:
             px, py = self.qpos(person.d)
             canvas.blit(ui.VISITOR[:4] + (ui.VISITOR_STEP if person.walking else ui.VISITOR[4:]), px, py, person.pal)

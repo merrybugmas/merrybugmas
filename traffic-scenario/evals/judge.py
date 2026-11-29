@@ -33,6 +33,11 @@ def execute(argv):
 # 시험 서버에서 남긴 진행 알림을 실행한 터미널과 운영 서버의 화면에 전달
 def relay(phase, message):
     print(f"[{phase}] {message}", file=sys.stderr, flush=True)
+
+    # 결과 요약에 가설을 싣도록 에이전트가 남긴 알림을 심판 폴더에 기록
+    with (ROOT / "data" / "progress.jsonl").open("a") as file:
+        file.write(json.dumps({"phase": phase, "message": message}, ensure_ascii=False) + "\n")
+
     control, data = os.getenv("MBM_RELAY_CONTROL"), os.getenv("MBM_RELAY_DATA")
     # 수정하는 동안 운영 쪽 유입이 이어져 실험이 바뀌므로 보낼 때마다 가장 최근 실험을 찾음
     folders = [f for f in (Path(data) / "runs").glob("*") if (f / "config.json").exists()] if control and data else []

@@ -155,3 +155,18 @@ def test_judge_relays_agent_progress_to_production_screen(monkeypatch, tmp_path)
     judge.execute(["progress", "run-test", "analyzing", "가설"])
     judge.execute(["scope"])
     assert len(sent) == 1 and sent[0]["run_id"] == "run-prod" and sent[0]["phase"] == "analyzing" and sent[0]["message"] == "가설"
+
+
+def test_repair_summary_carries_hypothesis_and_rates_to_the_screen(tmp_path):
+    judge_data = tmp_path / "judge" / "data"
+    judge_data.mkdir(parents=True)
+    (judge_data / "progress.jsonl").write_text(json.dumps({"phase": "analyzing", "message": "첫 실험 성공률 9%"}, ensure_ascii=False) + "\n"
+        + json.dumps({"phase": "modifying", "message": "가설: 상품마다 연결을 열어 재고를 조회한다. 예상: 99% 이상"}, ensure_ascii=False) + "\n")
+    (judge_data / "bridge-decision.json").write_text(json.dumps({"customer_success_rate": {"before": 0.117, "after": 1.0}}))
+    prod = tmp_path / "prod"
+    prod.mkdir()
+    out = {"passed": True, "outcome": "repaired", "pr": {"dry_run": True, "files": ["traffic-scenario/backend/catalog.py"]}}
+    repair.summarize(prod, {"judge": str(tmp_path / "judge")}, out, "+++ b/x\n+a\n+b\n--- a/x\n-c\n")
+    value = json.loads((prod / "repair-summary.json").read_text())
+    assert value["cause"] == "상품마다 연결을 열어 재고를 조회한다" and value["fix"] == "backend/catalog.py +2줄 -1줄"
+    assert (value["before"], value["after"], value["pr"]) == (0.117, 1.0, "올릴 내용 준비됨")

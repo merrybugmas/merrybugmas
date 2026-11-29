@@ -723,6 +723,20 @@ class TrafficFrontendTests(unittest.TestCase):
         session.keep_load()
         self.assertEqual(len(calls), 1)
 
+    # 오른쪽 칸에 큰 성공률과 수정 단계와 결과 요약 표시
+    def test_panel_shows_big_rate_steps_and_repair_summary(self):
+        session = Session('http://127.0.0.1:8000')
+        session.run_id, session.run = 'run-1', snapshot(status='completed')
+        session.run['client_counts'].update(success=440, failed=560)
+        session.phase = 'modifying'
+        session.summary = {'passed': True, 'before': 0.44, 'after': 1.0, 'cause': '전체 조회', 'fix': 'backend/catalog.py +3줄 -0줄', 'pr': '올릴 내용 준비됨'}
+        frame = ui.ANSI.sub('', '\n'.join(compose(TrafficWorld(session), 180, 46)))
+        self.assertIn('제때 답을 받은 고객', frame)
+        self.assertIn('48;5;196', '\n'.join(compose(TrafficWorld(session), 180, 46)))
+        self.assertIn('조사›수정›재시작›시험›비교›완료', frame)
+        self.assertIn('시험 서버 44% → 100%', frame)
+        self.assertIn('원인: 전체 조회', frame)
+
 
 if __name__ == '__main__':
     unittest.main()

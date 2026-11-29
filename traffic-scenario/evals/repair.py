@@ -57,6 +57,29 @@ def notifier(control, data_dir):
     return notify
 
 
+# 화면에 보여 줄 결과 요약을 운영 서버의 데이터 폴더에 저장
+def summarize(data_dir, result, out, diff=""):
+    judge = Path(result["judge"]) / "data"
+    notes = [json.loads(line) for line in (judge / "progress.jsonl").read_text().splitlines()] if (judge / "progress.jsonl").exists() else []
+    # 원인은 에이전트가 수정 전에 남긴 가설의 첫 문장을 그대로 씀
+    cause = next((n["message"] for n in notes if "가설" in n["message"]), "")
+    cause = cause.split(". ")[0].removeprefix("가설: ").strip()[:90]
+    decision = json.loads((judge / "bridge-decision.json").read_text()) if (judge / "bridge-decision.json").exists() else {}
+    rate = decision.get("customer_success_rate", {})
+    added = sum(line.startswith("+") and not line.startswith("+++") for line in diff.splitlines())
+    removed = sum(line.startswith("-") and not line.startswith("---") for line in diff.splitlines())
+    files = ", ".join(f.removeprefix("traffic-scenario/") for f in (out.get("pr") or {}).get("files", []))
+    pr = (out.get("pr") or {})
+    value = {"passed": bool(out.get("passed")), "outcome": out.get("outcome"), "before": rate.get("before"), "after": rate.get("after"), "cause": cause,
+             "fix": f"{files} +{added}줄 -{removed}줄" if files else "", "pr": pr.get("url") or ("올릴 내용 준비됨" if pr.get("dry_run") else "")}
+
+    if out.get("outcome") == "untouched":
+        value.update(cause="정상으로 판정", fix="수정하지 않음", after=(result.get("load") or {}).get("customer_success_rate"),
+                     before=(result.get("load") or {}).get("customer_success_rate"))
+
+    (Path(data_dir) / "repair-summary.json").write_text(json.dumps(value, ensure_ascii=False, indent=2))
+
+
 # 시험 환경에서 고치고 채택된 수정의 PR 준비
 def repair(data_dir, control, confirm=False, draft=True, agent=True, model="gpt-6.2-sol", effort="medium", timeout=1800):
     run_id, config = latest_run(data_dir)
@@ -72,12 +95,14 @@ def repair(data_dir, control, confirm=False, draft=True, agent=True, model="gpt-
     if result.get("outcome") != "repaired" or not result.get("passed"):
         notify("finished" if result.get("outcome") == "untouched" else "failed",
                "시험 서버에서 정상으로 판정돼 수정하지 않았습니다." if result.get("outcome") == "untouched" else "채택된 수정이 없어 PR을 만들지 않았습니다.")
+        summarize(data_dir, result, out)
 
         return out
 
     # 시험 환경의 작업 폴더에서 바뀐 내용만 뽑아 PR로 올림
     diff = subprocess.run(["git", "diff", "HEAD", "--", *publish.FILES], cwd=Path(result["workspace"]).parent, capture_output=True, text=True, check=True).stdout
     out["pr"] = publish.publish(Path(result["judge"]) / "data", confirm, draft, diff=diff)
+    summarize(data_dir, result, out, diff)
     # PR이 실제로 올라갔을 때만 화면에 축하 연출을 띄움
     if out["pr"].get("published"):
         notify("celebrating", "시험 서버 검증을 통과한 수정을 PR로 올렸습니다. 병합은 사람이 합니다.")
