@@ -41,6 +41,9 @@ def record(argv, done):
     out = out if isinstance(out, dict) else {}
     line = {"argv": argv, "code": done.returncode, "decision": out.get("decision"), "judgement": out.get("judgement")}
 
+    # 저장소를 새로 받은 직후에는 데이터 폴더가 없음
+    (ROOT / "data").mkdir(exist_ok=True)
+
     with (ROOT / "data" / "judge-log.jsonl").open("a") as file:
         file.write(json.dumps(line, ensure_ascii=False) + "\n")
 
@@ -50,6 +53,8 @@ def relay(phase, message):
     print(f"[{phase}] {message}", file=sys.stderr, flush=True)
 
     # 결과 요약에 가설을 싣도록 에이전트가 남긴 알림을 심판 폴더에 기록
+    (ROOT / "data").mkdir(exist_ok=True)
+
     with (ROOT / "data" / "progress.jsonl").open("a") as file:
         file.write(json.dumps({"phase": phase, "message": message}, ensure_ascii=False) + "\n")
 
