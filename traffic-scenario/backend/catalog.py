@@ -34,6 +34,7 @@ def initialize(path: Path, count=100000, seed=42):
         con.execute("CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
 
         if con.execute("SELECT 1 FROM metadata WHERE key='dataset_hash'").fetchone():
+            con.execute(INDEX_SQL)
             return
 
         con.execute("CREATE TABLE products(product_id INTEGER PRIMARY KEY,name TEXT NOT NULL,category TEXT NOT NULL,price INTEGER NOT NULL,shop_name TEXT NOT NULL,location TEXT NOT NULL)")
@@ -54,6 +55,7 @@ def initialize(path: Path, count=100000, seed=42):
             con.executemany("INSERT INTO products VALUES(?,?,?,?,?,?)", batch)
 
         con.executemany("INSERT INTO metadata VALUES(?,?)", [("dataset_hash", "sha256:" + h.hexdigest()), ("count", str(count)), ("seed", str(seed))])
+        con.execute(INDEX_SQL)
 
 
 # 조건에 맞는 상품 DB 조회
