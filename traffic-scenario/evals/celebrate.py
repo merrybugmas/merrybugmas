@@ -17,17 +17,20 @@ def preview(seconds=600):
 
     session = Session("http://127.0.0.1:9")
     world = TrafficWorld(session)
-    session.run_id = "run-preview"
+    session.run_id, session.celebrate_id = "run-preview", "preview"
     session.run = {"run_id": "run-preview", "status": "completed", "telemetry_complete": True, "agent_phase": "idle", "source_run_id": None,
                    "server_counts": {"received": 6000, "queued": 0, "processing": 0, "succeeded": 2640, "failed": 3360, "cancelled": 0},
                    "client_counts": {"planned": 6000, "sent": 6000, "success": 2640, "failed": 3360, "pending": 0, "dropped": 0},
                    "metrics": {"avg_response_ms": 2400.0, "p95_response_ms": 3100.0, "failure_rate": 0.56, "success_rps": 41.0}}
     sample = {"passed": True, "before": 0.44, "after": 1.0, "cause": "상품 표 전체 조회와 임시 정렬이 대기를 쌓음",
-              "fix": "backend/catalog.py +3줄", "pr": "초안 PR 등록"}
+              "fix": "backend/catalog.py +3줄", "pr": "초안 PR 등록", "celebrate": "preview"}
 
     # 네 초마다 다음 단계로 넘기며 마지막에 결과 요약과 축하 연출을 띄움
     def cycle():
         started = time.monotonic()
+        # 줄 선 고객의 모습도 볼 수 있게 화면 배치가 끝난 뒤 대기 중인 요청을 몇 개 넣음
+        time.sleep(1)
+        session.apply([{"type": "request.received", "request_id": f"r{i}", "customer_id": f"c{i}", "data": {}} for i in range(14)])
 
         while time.monotonic() - started < seconds:
             for phase in ("analyzing", "modifying", "restarting", "testing", "comparing", "finished", "celebrating", "failed"):

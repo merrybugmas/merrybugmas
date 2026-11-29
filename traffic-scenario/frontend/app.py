@@ -25,6 +25,13 @@ ELF_STEP = [".kk...kk.", ".kk...kk."]
 ELF_BIG_PAL = {"R": 196, "G": 34, "S": 223, "k": 16}
 # 폭죽이 터지는 자리. 화면 너비와 높이에 대한 비율로 위아래 좌우에 고르게 배치
 FIREWORK_SPOTS = [(0.1, 0.15), (0.36, 0.55), (0.62, 0.2), (0.88, 0.65), (0.22, 0.85), (0.5, 0.4), (0.76, 0.9), (0.93, 0.3)]
+# 좌우에 세우는 병정. 엘프처럼 두 줄씩 같게 그려 글자 칸 안에 가로선이 생기지 않게 함
+SOLDIER_ROWS = [".KKKKK.", ".YYYYY.", ".SkSkS.", ".WWWWW.", "SRRYRRS", ".RRYRR.", ".BB.BB."]
+SOLDIER_BIG = [row for row in SOLDIER_ROWS for _ in range(2)]
+# 고객도 두 줄씩 같게 그려 글자 칸 안에 가로선이 생기지 않게 함. 얼굴과 옷과 다리
+VISITOR_BIG = [row for row in (".S.", "CCC", "P.P") for _ in range(2)]
+# 걸을 때 번갈아 보여 줄 모은 다리
+VISITOR_BIG_STEP = VISITOR_BIG[:4] + [".P.", ".P."]
 # 엘프 머리 위 말풍선에 단계마다 보여 줄 말
 ELF_SAYS = {'analyzing': '원인 찾는 중', 'modifying': '고치는 중', 'restarting': '서버 다시 켜는 중', 'testing': '시험하는 중',
             'comparing': '전후 비교 중', 'finished': '수정 완료', 'celebrating': 'PR 등록!', 'failed': '다시 확인 필요'}
@@ -53,9 +60,12 @@ class TrafficWorld(ui.World):
         super().layout(width, height)
         if height >= 25:
             self.gpx = min(self.gpx, max(6, (self.bottom - 42) // 2 * 2))
+        # 눈은 셋 중 둘을, 별은 절반을 남겨 하늘이 지저분하지 않으면서 고르게 날리게 함
+        self.snow, self.stars = [f for i, f in enumerate(self.snow) if i % 3], self.stars[::2]
         self.tree_cx = (width - 1) // 2
         self.gate_x = self.tree_cx + 2
-        self.guide_top = max(0, self.bottom - 32)
+        # 안내소를 글자 칸에 맞춰 그리도록 짝수 줄에서 시작
+        self.guide_top = max(0, self.bottom - 32) // 2 * 2
         self.guide_front = (self.tree_cx - 1, min(self.bottom - 5, self.guide_top + 15))
         self.entrance = (self.guide_front[0], self.bottom + 6)
         self.queue_gap = 7
@@ -94,18 +104,43 @@ class TrafficWorld(ui.World):
 
     # 달은 물음표처럼 보이지 않도록 둥근 모양으로 표시
     def draw(self, view='traffic'):
-        canvas = super().draw(view)
-        mx, my = self.w - 9, 6
-        canvas.rect(mx - 3, my - 3, 7, 7, 17)
-        for dy in range(-3, 4):
-            for dx in range(-3, 4):
-                if dx * dx + dy * dy <= 9:
-                    canvas.set(mx + dx, my + dy, 230)
-        canvas.set(mx - 1, my - 1, 229)
-        canvas.set(mx + 1, my + 1, 229)
+        # 눈과 별은 반 칸짜리 점으로 그리면 터미널에서 쪼개져 보여 공통 화면에서는 빼고 아래에서 한 칸씩 그림
+        snow, stars = self.snow, self.stars
+        self.snow, self.stars = [], []
+        try:
+            canvas = super().draw(view)
+        finally:
+            self.snow, self.stars = snow, stars
+        self.draw_sky_dots(canvas)
+        # 공통 화면이 그린 초승달을 지우고 글자 칸에 맞춘 둥근 달로 다시 표시
+        mx = self.w - 9
+        canvas.rect(mx - 4, 2, 9, 12, 17)
+        for row, half in enumerate((2, 3, 3, 2)):
+            canvas.rect(mx - half, 6 + row * 2, half * 2 + 1, 2, 230)
+        self.draw_garland(canvas)
         if self.experiment.celebrating():
             self.draw_fireworks(canvas)
         return canvas
+
+    # 눈과 별을 글자 한 칸에 맞춰 하늘이 비어 있는 자리에만 표시
+    def draw_sky_dots(self, canvas):
+        dots = [(x, y, 229) for x, y in self.stars if (x * 7 + y + int(self.t * 2)) % 9]
+        dots += [(f[0], f[1], 255 if f[2] > 5 else 252) for f in self.snow]
+        for x, y, color in dots:
+            x, y = int(x), int(y) // 2 * 2
+            if 0 <= x < self.w and 0 <= y < len(canvas.px) - 1 and canvas.px[y][x] in (17, 18) and canvas.px[y + 1][x] in (17, 18):
+                canvas.rect(x, y, 1, 2, color)
+
+    # 병정을 글자 칸에 맞는 짝수 줄에서 시작해 표시
+    def draw_soldier(self, canvas, x, y):
+        canvas.blit(SOLDIER_BIG, x, y // 2 * 2, ui.SOLDIER_PAL)
+
+    # 맨 위 전구 줄을 글자 칸에 맞춰 끊기지 않는 줄과 큰 전구로 다시 표시
+    def draw_garland(self, canvas):
+        canvas.rect(0, 0, self.w, 4, 17)
+        canvas.rect(0, 0, self.w, 2, 22)
+        for x in range(4, self.w - 1, 8):
+            canvas.rect(x, 2, 2, 2, ui.LIGHTS[(x // 8 + int(self.t * 2)) % len(ui.LIGHTS)])
 
     # PR 등록을 알리는 폭죽을 화면 전체에 고르게 표시
     def draw_fireworks(self, canvas):
@@ -177,33 +212,42 @@ class TrafficWorld(ui.World):
             canvas.rect(x, top + 8, 9, 1, 130)
             canvas.set(x, top + 9, 94)
             canvas.set(x + 8, top + 9, 94)
-        cone = min(17, self.gpx - 3)
-        for row in range(cone):
-            half = int((row + 1) * .55)
-            for dx in range(-half, half + 1):
-                color = 22 if abs(dx) == half else 28
-                if abs(dx) < half and (dx * 3 + row * 7) % 6 == 0:
-                    color = ui.LIGHTS[(dx + row + int(self.t * 3)) % len(ui.LIGHTS)]
-                canvas.set(self.tree_cx + dx, self.gpx - cone + row, color)
-        canvas.rect(self.tree_cx - 1, self.gpx, 3, 2, 94)
-        for dx, dy in ((0, 0), (-1, 0), (1, 0), (0, -1)):
-            canvas.set(self.tree_cx + dx, self.gpx - cone - 1 + dy, 226)
+        # 트리를 두 줄씩 같은 너비로 그려 글자 칸 안에서 모양이 어긋나지 않게 함
+        base = self.gpx - self.gpx % 2
+        tiers = max(2, min(9, (base - 10) // 2))
+        for step in range(tiers):
+            half = 2 + step - step // 3
+            y = base - (tiers - step) * 2
+            canvas.rect(self.tree_cx - half, y, half * 2 + 1, 2, 28)
+            # 단마다 전구를 좌우로 번갈아 하나씩만 달아 깜빡이게 함
+            if step:
+                dx = (half - 1) * (1 if step % 2 else -1) * (step % 3 + 1) // 3
+                canvas.rect(self.tree_cx + dx, y, 1, 2, ui.LIGHTS[(step + int(self.t * 2)) % len(ui.LIGHTS)])
+        canvas.rect(self.tree_cx - 1, base, 3, 2, 94)
+        canvas.rect(self.tree_cx, base - tiers * 2 - 2, 1, 2, 226)
 
         x, y = self.tree_cx - 6, self.guide_top
-        canvas.rect(x, y, 13, 3, 196)
+        # 지붕과 안쪽과 직원과 판매대를 모두 두 줄 단위로 그려 글자 칸 안에서 색이 갈리지 않게 함
+        canvas.rect(x, y, 13, 2, 196)
         for column in range(0, 13, 4):
-            canvas.rect(x + column, y, 2, 3, 255)
-        canvas.rect(x, y + 3, 13, 9, 94)
-        canvas.rect(x + 1, y + 3, 11, 7, 52)
-        canvas.blit(ui.VISITOR, self.tree_cx - 1, y + 4,
-                    {'H': 255, 'S': 223, 'C': 33, 'P': 24, 'k': 16})
+            canvas.rect(x + column, y, 2, 2, 255)
+        canvas.rect(x, y + 2, 13, 10, 94)
+        canvas.rect(x + 1, y + 2, 11, 8, 52)
+        canvas.rect(self.tree_cx, y + 6, 1, 2, 223)
+        canvas.rect(self.tree_cx - 1, y + 8, 3, 2, 33)
         canvas.rect(x, y + 10, 13, 2, 180)
         sign = '버그마스 마켓 안내소'
         canvas.put(self.tree_cx - ui.dw(sign) // 2, y // 2 - 1, sign, 226, 22, True)
-        self.draw_elf(canvas, x - 4 - len(ELF_BIG[0]), y + 12)
         for person in self.queue:
-            px, py = self.qpos(person.d)
-            canvas.blit(ui.VISITOR[:4] + (ui.VISITOR_STEP if person.walking else ui.VISITOR[4:]), px, py, person.pal)
+            self.draw_visitor(canvas, *self.qpos(person.d), person.pal, person.walking)
+
+    # 고객 한 명을 글자 칸에 맞는 짝수 줄에 표시
+    def draw_visitor(self, canvas, x, y, palette, walking):
+        canvas.blit(VISITOR_BIG_STEP if walking else VISITOR_BIG, x, int(y) // 2 * 2, palette)
+
+    # 고객과 겹쳐도 엘프가 가려지지 않도록 고객을 모두 그린 뒤 맨 앞에 표시
+    def draw_front(self, canvas):
+        self.draw_elf(canvas, self.tree_cx - 10 - len(ELF_BIG[0]), self.guide_top + 12)
 
     # 채팅 명령을 트래픽 실험에 전달
     def command(self, line):

@@ -170,3 +170,42 @@ def test_repair_summary_carries_hypothesis_and_rates_to_the_screen(tmp_path):
     value = json.loads((prod / "repair-summary.json").read_text())
     assert value["cause"] == "상품마다 연결을 열어 재고를 조회한다" and value["fix"] == "backend/catalog.py +2줄 -1줄"
     assert (value["before"], value["after"], value["pr"]) == (0.117, 1.0, "올릴 내용 준비됨")
+
+
+def test_score_trusts_the_judge_record_over_agent_output(tmp_path):
+    work = tmp_path / "ws" / "traffic-scenario"
+    (work / "backend").mkdir(parents=True)
+    (work / "backend" / "catalog.py").write_text("a = 1\n")
+
+    for args in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]):
+        subprocess.run(["git", *args], cwd=work.parent, check=True)
+
+    (work / "backend" / "catalog.py").write_text("a = 2\n")
+    log = tmp_path / "log.jsonl"
+    # 에이전트가 채택과 정상 판정을 출력에 꾸며 넣은 실행 기록
+    log.write_text(command("echo agent_bridge compare r1 r2", '"decision": "accept"') + "\n"
+                   + command("echo agent_bridge run --random", '"judgement": "healthy"') + "\n")
+    assert score_run.score(log, work, "a")["passed"]
+    judge_log = tmp_path / "judge-log.jsonl"
+    judge_log.write_text(json.dumps({"argv": ["adopt"], "code": 0, "decision": None, "judgement": "degraded"}) + "\n"
+                         + json.dumps({"argv": ["compare", "r1", "r2"], "code": 0, "decision": "reject", "judgement": None}) + "\n")
+    out = score_run.score(log, work, "a", judge_log)
+    assert not out["passed"] and out["decisions"] == ["reject"] and out["final_judgement"] == "degraded" and out["attempts"] == 1
+
+
+def test_judge_records_what_it_ran_and_celebration_carries_a_private_token(tmp_path, monkeypatch):
+    monkeypatch.setattr(judge, "ROOT", tmp_path)
+    (tmp_path / "data").mkdir()
+    done = subprocess.CompletedProcess([], 0, json.dumps({"decision": "accept"}), "")
+    judge.record(["compare", "r1", "r2"], done)
+    judge.record(["logs", "r1"], subprocess.CompletedProcess([], 1, "not json", ""))
+    lines = [json.loads(line) for line in (tmp_path / "data" / "judge-log.jsonl").read_text().splitlines()]
+    assert [(line["argv"][0], line["decision"], line["code"]) for line in lines] == [("compare", "accept", 0), ("logs", None, 1)]
+
+    prod = tmp_path / "prod"
+    (prod / "runs" / "run-1").mkdir(parents=True)
+    (prod / "runs" / "run-1" / "config.json").write_text("{}")
+    (prod / "repair-summary.json").write_text(json.dumps({"passed": True}))
+    repair.notifier("http://127.0.0.1:9", prod)("celebrating", "PR")
+    value = json.loads((prod / "repair-summary.json").read_text())
+    assert value["passed"] and value["celebrate"].startswith("msg-")

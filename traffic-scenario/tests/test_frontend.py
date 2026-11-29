@@ -4,7 +4,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from frontend.app import TrafficWorld, compose, frame_update, handle_input, saved_run, ui
+from frontend.app import SOLDIER_BIG, TrafficWorld, compose, frame_update, handle_input, saved_run, ui
 from frontend.session import Session
 
 
@@ -224,7 +224,7 @@ class TrafficFrontendTests(unittest.TestCase):
             session.apply([{'type': 'request.' + kind, 'request_id': 'r1', 'customer_id': 'c1', 'data': {}}])
             world.update(.1)
             canvas = world.draw('traffic')
-            self.assertEqual(canvas.get(world.tree_cx - 1, world.guide_top + 6), 33)
+            self.assertEqual(canvas.get(world.tree_cx - 1, world.guide_top + 8), 33)
 
     # 짧은 요청도 고객 안내 장면을 유지한 뒤 같은 캐릭터로 퇴장
     def test_processing_visual_holds_without_changing_real_status(self):
@@ -468,8 +468,9 @@ class TrafficFrontendTests(unittest.TestCase):
         world = TrafficWorld(session)
         with patch.object(ui.PixelCanvas, 'blit', autospec=True, side_effect=ui.PixelCanvas.blit) as blit:
             frame = compose(world, 140, 45)
-        guards = [call.args[2:4] for call in blit.call_args_list if call.args[1] == ui.SOLDIER]
-        self.assertEqual(guards, [(2, world.gpx - 13), (world.w - 9, world.gpx - 13)])
+        guards = [call.args[2:4] for call in blit.call_args_list if call.args[1] == SOLDIER_BIG]
+        top = (world.gpx - 13) // 2 * 2
+        self.assertEqual(guards, [(2, top), (world.w - 9, top)])
         self.assertTrue(all(x >= 11 and x + 9 <= world.w - 10 for x, name, _ in world.booths))
         self.assertNotIn('마켓 개장 준비', ui.ANSI.sub('', frame[2]))
         scene = ui.ANSI.sub('', '\n'.join(frame[3:-6]))
@@ -644,7 +645,11 @@ class TrafficFrontendTests(unittest.TestCase):
         world.update(.1)
         calm = '\n'.join(compose(world, 180, 45))
         self.assertFalse(session.celebrating())
-        session.apply([{'type': 'agent.progress', 'data': {'phase': 'celebrating', 'message': 'PR 등록'}}])
+        # 수정 실행기가 요약에 적어 둔 번호가 없는 축하 신호는 받아들이지 않음
+        session.apply([{'type': 'agent.progress', 'data': {'phase': 'celebrating', 'message': 'PR 등록', 'message_id': 'msg-forged'}}])
+        self.assertFalse(session.celebrating())
+        session.summary = {'celebrate': 'msg-real'}
+        session.apply([{'type': 'agent.progress', 'data': {'phase': 'celebrating', 'message': 'PR 등록', 'message_id': 'msg-real'}}])
         self.assertTrue(session.celebrating())
         self.assertIn('PR 등록 완료', session.status()['agent'])
         world.update(.4)

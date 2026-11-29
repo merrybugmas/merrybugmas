@@ -23,11 +23,26 @@ def execute(argv):
         return {"output": json.dumps({"error": "COMMAND_NOT_ALLOWED", "allowed": sorted(ALLOWED)}, ensure_ascii=False) + "\n", "code": 2}
 
     done = subprocess.run([sys.executable, "-B", "-m", "agent_bridge", *argv], cwd=ROOT, capture_output=True, text=True)
+    record(argv, done)
 
     if argv[0] == "progress" and len(argv) >= 4:
         relay(argv[2], argv[3])
 
     return {"output": done.stdout or done.stderr, "code": done.returncode}
+
+
+# 채점이 에이전트의 출력 대신 읽도록 실행한 명령과 판정을 에이전트가 쓸 수 없는 심판 폴더에 기록
+def record(argv, done):
+    try:
+        out = json.loads(done.stdout)
+    except ValueError:
+        out = {}
+
+    out = out if isinstance(out, dict) else {}
+    line = {"argv": argv, "code": done.returncode, "decision": out.get("decision"), "judgement": out.get("judgement")}
+
+    with (ROOT / "data" / "judge-log.jsonl").open("a") as file:
+        file.write(json.dumps(line, ensure_ascii=False) + "\n")
 
 
 # 시험 서버에서 남긴 진행 알림을 실행한 터미널과 운영 서버의 화면에 전달

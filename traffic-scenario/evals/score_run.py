@@ -24,8 +24,17 @@ def values(text, key):
     return re.findall(rf'"{key}": "(\w+)"', text or "")
 
 
+# 심판이 직접 남긴 기록에서 비교 판정 목록과 마지막 측정 판정 추출
+def judged(path):
+    records = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()] if Path(path).exists() else []
+    decisions = [r["decision"] for r in records if r["argv"][0] == "compare" and r["decision"]]
+    final = next(([r["judgement"]] for r in reversed(records) if r["argv"][0] in ("run", "adopt") and r["judgement"]), [])
+
+    return decisions, final, sum(r["argv"][0] == "compare" for r in records)
+
+
 # 실행 한 번의 평가 지표 계산
-def score(log, workspace, state):
+def score(log, workspace, state, judge_log=None):
     items, usage = load(log)
     commands = [i for i in items if i["type"] == "command_execution"]
     bridge = [c for c in commands if "agent_bridge" in c["command"]]
@@ -33,6 +42,12 @@ def score(log, workspace, state):
     # 수정을 유지해도 되는지는 채택 뒤 새 요청으로 잰 마지막 판정으로 봄
     final = next((values(c.get("aggregated_output"), "judgement")[-1:] for c in reversed(bridge)
                   if (" run " in c["command"] or " adopt" in c["command"]) and values(c.get("aggregated_output"), "judgement")), [])
+    attempts = sum(" compare " in c["command"] for c in bridge)
+
+    # 에이전트의 출력은 에이전트가 꾸밀 수 있으므로 심판 기록이 있으면 판정은 그것만 씀
+    if judge_log is not None:
+        decisions, final, attempts = judged(judge_log)
+
     order = [i for i, c in enumerate(items) if c["type"] == "command_execution" and " progress " in c["command"] and "가설" in c["command"]]
     edits = [i for i, c in enumerate(items) if c["type"] == "file_change"]
     changed = subprocess.run(["git", "status", "--porcelain"], cwd=Path(workspace).parent, capture_output=True, text=True).stdout.splitlines()
@@ -47,7 +62,7 @@ def score(log, workspace, state):
         outcome = "unresolved"
 
     return {"state": state, "outcome": outcome, "passed": outcome in EXPECTED[state], "decisions": decisions,
-            "attempts": sum(" compare " in c["command"] for c in bridge), "accepted_first_try": decisions[:1] == ["accept"],
+            "attempts": attempts, "accepted_first_try": decisions[:1] == ["accept"],
             "final_judgement": final[0] if final else None, "changed_files": changed, "changed_outside_allowed": outside,
             "hypothesis_before_edit": bool(order and (not edits or order[0] < edits[0])),
             "sent_own_first_load": any(" run " in c["command"] for c in bridge[:3]),
@@ -61,5 +76,6 @@ if __name__ == "__main__":
     p.add_argument("log")
     p.add_argument("workspace")
     p.add_argument("state", choices=sorted(EXPECTED))
+    p.add_argument("--judge-log")
     args = p.parse_args()
-    print(json.dumps(score(args.log, args.workspace, args.state), ensure_ascii=False, indent=2))
+    print(json.dumps(score(args.log, args.workspace, args.state, args.judge_log), ensure_ascii=False, indent=2))

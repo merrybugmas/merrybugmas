@@ -327,7 +327,7 @@ class Session:
                     self.agent = PHASES[data['phase']] + ': ' + data['message']
                     self.phase = data['phase']
                     if data['phase'] == 'celebrating':
-                        self.celebrate_until = time.monotonic() + CELEBRATION_S
+                        self.celebrate_until, self.celebrate_id = time.monotonic() + CELEBRATION_S, data.get('message_id')
                 elif kind == 'log' and data['source'] != 'target':
                     self.line_seq += 1
                     self.lines.append((self.line_seq, data['message']))
@@ -372,9 +372,9 @@ class Session:
             self.baseline = self.baseline or snapshot['source_run_id']
             self.detail = detail
 
-    # PR 등록 축하 연출을 보여 줄 시간인지 확인
+    # 축하 연출을 보여 줄 시간인지 확인. 수정 실행기가 결과 요약에 적어 둔 번호와 같은 신호만 인정
     def celebrating(self):
-        return time.monotonic() < self.celebrate_until
+        return time.monotonic() < self.celebrate_until and bool(self.celebrate_id) and self.celebrate_id == (self.summary or {}).get('celebrate')
 
     # 기존 마켓 상태에 실험 정보 추가
     def status(self):
@@ -729,7 +729,7 @@ class Session:
             message = ':( 안내 지연 중' if snapshot['server_counts']['queued'] else ':) 요청 처리 중' if snapshot['status'] in ('pending', 'running') else ':) 실험 종료'
         frame.append(ui.seg_line([('  ' + status, 203 if state['error'] else 159)], width, 235))
         for x, y in ((2, world.gpx - 13), (max(3, scene_width - 9), world.gpx - 13)):
-            cv.blit(ui.SOLDIER, x, y, ui.SOLDIER_PAL)
+            world.draw_soldier(cv, x, y)
         with self.lock:
             request_map = dict(self.requests)
         for person in world.queue:
@@ -747,13 +747,13 @@ class Session:
             palette = person['palette']
             moving = person and (not processing or world.t < person['born'] + person['duration'])
             walking = moving and int((world.t - person['born']) * 6) % 2
-            sprite = ui.VISITOR[:4] + (ui.VISITOR_STEP if walking else ui.VISITOR[4:])
-            cv.blit(sprite, x, y, palette)
+            world.draw_visitor(cv, x, y, palette, walking)
             if self.customer_mark_visible(world, person, processing):
                 mark, color = self.customer_mark(request)
                 cv.put(int(x) + 1, max(0, int(y) // 2 - 1), mark, color)
             world.hits.append((int(x) + 1, int(x) + 3, int(y) // 2 + 4, int(y) // 2 + 7,
                                lambda rid=request['request_id']: self.command('select ' + rid)))
+        world.draw_front(cv)
         cv.put(world.tree_cx - ui.dw(message) // 2, max(0, world.guide_top // 2 - 3),
                message, 16, 230, True)
         if snapshot:

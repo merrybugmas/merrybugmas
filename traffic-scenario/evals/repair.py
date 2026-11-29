@@ -46,6 +46,12 @@ def notifier(control, data_dir):
         print(f"[{phase}] {message}", file=sys.stderr, flush=True)
         # 수정하는 동안 유입이 이어져 실험이 바뀌므로 보낼 때마다 가장 최근 실험을 찾음
         body = {"run_id": latest_run(data_dir)[0], "operation_id": "agent", "message_id": "msg-" + uuid.uuid4().hex[:16], "phase": phase, "message": message}
+
+        # 에이전트는 네트워크로 운영 서버에 직접 알림을 보낼 수 있으므로 화면은 이 번호가 맞는 축하 신호만 받아들임
+        if phase == "celebrating":
+            path = Path(data_dir) / "repair-summary.json"
+            path.write_text(json.dumps({**(json.loads(path.read_text()) if path.exists() else {}), "celebrate": body["message_id"]}, ensure_ascii=False, indent=2))
+
         request = urllib.request.Request(control + "/api/agent/progress", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
 
         # 화면 알림이 실패해도 수정 작업은 계속함

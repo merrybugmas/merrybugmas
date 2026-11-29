@@ -115,13 +115,15 @@ def run_once(state, dest, catalog, rules="study", effort="medium", timeout=1800,
 
             with (root / "codex.jsonl").open("w") as out, (root / "codex.err").open("w") as err:
                 try:
-                    code = subprocess.run(command, stdout=out, stderr=err, stdin=subprocess.DEVNULL, timeout=timeout).returncode
+                    # 운영 서버의 주소와 데이터 폴더를 알 수 없도록 실험용 환경변수는 넘기지 않음
+                    plain = {k: v for k, v in os.environ.items() if not k.startswith("MBM_")}
+                    code = subprocess.run(command, stdout=out, stderr=err, stdin=subprocess.DEVNULL, timeout=timeout, env=plain).returncode
                     result["timed_out"] = False
                 except subprocess.TimeoutExpired:
                     code, result["timed_out"] = None, True
 
             result.update(exit_code=code, elapsed_s=round(time.monotonic() - started, 1))
-            result.update(score_run.score(root / "codex.jsonl", info["workspace"], state))
+            result.update(score_run.score(root / "codex.jsonl", info["workspace"], state, Path(info["judge"]) / "data" / "judge-log.jsonl"))
             # 심판 폴더의 추적 파일이 바뀌었으면 격리가 깨진 것. 두 서버 파일은 링크라서 여기에 잡히지 않음
             changed = subprocess.run(["git", "status", "--porcelain"], cwd=root / "judge", capture_output=True, text=True).stdout.splitlines()
             result["judge_changed"] = sorted(line[3:] for line in changed)
