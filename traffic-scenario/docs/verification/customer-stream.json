@@ -1,0 +1,38 @@
+{
+  "normal": {
+    "command": "normal 300 9",
+    "run_id": "run-3e1402edab4a459f844a",
+    "success_representatives": 15,
+    "failure_representatives": 0,
+    "max_simultaneous_departures": 15,
+    "footer": "실험 종료 — 완료 300건 / 실패 0건 / 미전송 0건  | 고객 퇴장 연출 중",
+    "changed_output_ratio": 0.595,
+    "counts": {
+      "planned": 300,
+      "sent": 300,
+      "success": 300,
+      "failed": 0,
+      "pending": 0,
+      "dropped": 0
+    }
+  },
+  "surge": {
+    "command": "surge 1000 .5",
+    "run_id": "run-a81cfdb48eec44b1b179",
+    "success_representatives": 10,
+    "failure_representatives": 1,
+    "max_simultaneous_departures": 11,
+    "footer": "실험 종료 — 완료 291건 / 실패 709건 / 미전송 0건  | 고객 퇴장 연출 중",
+    "changed_output_ratio": 0.54,
+    "counts": {
+      "planned": 1000,
+      "sent": 1000,
+      "success": 291,
+      "failed": 709,
+      "pending": 0,
+      "dropped": 0
+    }
+  },
+  "employee_remained_visible": true,
+  "visual_check_scope": "Actual backend and rendered frames; no physical VS Code screen capture"
+}
